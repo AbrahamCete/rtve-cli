@@ -451,25 +451,40 @@ func decodeBoundedPage[T any](body []byte, maxItems int, routeLabel string, vali
 			}
 			nt := trimJSONWhitespace(numRaw)
 			if bytes.Equal(nt, []byte("null")) {
+				switch key {
+				case "number":
+					result.Number = nil
+				case "size":
+					result.Size = nil
+				case "offset":
+					result.Offset = nil
+				case "total":
+					result.Total = nil
+				case "totalPages":
+					result.TotalPages = nil
+				case "numElements":
+					result.NumElements = nil
+				}
 				continue
 			}
 			n, err := ParseExactJSONInt64(nt)
 			if err != nil || n < 0 || n > int64(mathMaxInt) {
 				return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s page.%s must be a non-negative integer", routeLabel, key)}
 			}
+			v := int(n)
 			switch key {
 			case "number":
-				result.Number = int(n)
+				result.Number = &v
 			case "size":
-				result.Size = int(n)
+				result.Size = &v
 			case "offset":
-				result.Offset = int(n)
+				result.Offset = &v
 			case "total":
-				result.Total = int(n)
+				result.Total = &v
 			case "totalPages":
-				result.TotalPages = int(n)
+				result.TotalPages = &v
 			case "numElements":
-				result.NumElements = int(n)
+				result.NumElements = &v
 			}
 
 		default:
@@ -528,6 +543,23 @@ func validateRawSubtitle(s *rawSubtitleItem) error {
 	return nil
 }
 
+func validateOffsetPageMetadata(feedLabel string, reqPage, reqOffset int, pageNumber, pageOffset *int) (int, []string) {
+	reportedOffset := reqOffset
+	var warnings []string
+	if pageOffset != nil {
+		reportedOffset = *pageOffset
+		if *pageOffset != reqOffset {
+			warnings = append(warnings, fmt.Sprintf("requested %s offset %d (page %d), upstream returned offset %d", feedLabel, reqOffset, reqPage, *pageOffset))
+		}
+	} else if reqOffset > 0 {
+		warnings = append(warnings, fmt.Sprintf("requested %s offset %d (page %d), but upstream omitted page.offset", feedLabel, reqOffset, reqPage))
+	}
+	if pageNumber != nil && *pageNumber > 0 && *pageNumber != 1 && *pageNumber != reqPage {
+		warnings = append(warnings, fmt.Sprintf("requested %s page %d (offset %d), upstream returned unexpected page number %d", feedLabel, reqPage, reqOffset, *pageNumber))
+	}
+	return reportedOffset, warnings
+}
+
 // ListVideos returns a paginated page of RTVE videos (all videos or one program's videos).
 func (c *Client) ListVideos(ctx context.Context, opts VideoListOptions) (*VideoListResult, error) {
 	norm, err := ValidateVideoListOptions(opts)
@@ -569,16 +601,25 @@ func (c *Client) ListVideos(ctx context.Context, opts VideoListOptions) (*VideoL
 		}
 	}
 
+	reportedOffset, warnings := validateOffsetPageMetadata("videos", norm.Page, offset, page.Number, page.Offset)
+
 	pi := PageInfo{
 		Page:          norm.Page,
 		Size:          norm.Size,
-		Offset:        offset,
-		Total:         page.Total,
-		TotalPages:    page.TotalPages,
+		Offset:        reportedOffset,
 		FetchedOnPage: len(page.Items),
 		Returned:      len(videos),
 	}
-	var warnings []string
+	if reportedOffset > 0 {
+		pi.UpstreamRemainingTotal = page.Total
+		pi.UpstreamRemainingPages = page.TotalPages
+		if page.Total != nil || page.TotalPages != nil {
+			warnings = append(warnings, fmt.Sprintf("RTVE videos endpoints report remaining items/pages after offset (offset=%d) rather than an unshifted global total; page.total and page.total_pages are omitted in favor of upstream_remaining_total/upstream_remaining_pages", reportedOffset))
+		}
+	} else {
+		pi.Total = page.Total
+		pi.TotalPages = page.TotalPages
+	}
 	if norm.Filter != "" {
 		pi.FilteredClientSide = true
 		pi.FilterQuery = norm.Filter
@@ -656,7 +697,7 @@ func (c *Client) GetSubtitles(ctx context.Context, videoID string, opts Subtitle
 		}
 	}
 
-	selected := selectSubtitleItems(page.Items, reqLang)
+	selected, fellBack := selectSubtitleItems(page.Items, reqLang)
 	if len(selected) == 0 {
 		return nil, &NotFoundError{
 			Message: fmt.Sprintf("subtitle language %q not available for video %s (available: %s)", reqLang, validID, strings.Join(avail, ", ")),
@@ -664,6 +705,10 @@ func (c *Client) GetSubtitles(ctx context.Context, videoID string, opts Subtitle
 	}
 
 	var warnings []string
+	if fellBack {
+		fallbackLang := strings.ToLower(strings.TrimSpace(selected[0].Lang))
+		warnings = append(warnings, fmt.Sprintf("default language 'es' not available; fell back to %q", fallbackLang))
+	}
 	if len(selected) > maxVTTTracks {
 		selected = selected[:maxVTTTracks]
 		warnings = append(warnings, fmt.Sprintf("truncated subtitle track download to %d tracks", maxVTTTracks))
@@ -702,6 +747,9 @@ func (c *Client) GetSubtitles(ctx context.Context, videoID string, opts Subtitle
 		if err != nil {
 			return nil, err
 		}
+		if len(cues) == 0 {
+			warnings = append(warnings, fmt.Sprintf("subtitle track %q contained 0 cues (empty WebVTT transcript)", lang))
+		}
 		tr := SubtitleTrack{
 			Lang:     lang,
 			Src:      resolvedURLs[i],
@@ -725,24 +773,24 @@ func (c *Client) GetSubtitles(ctx context.Context, videoID string, opts Subtitle
 	}, nil
 }
 
-func selectSubtitleItems(items []rawSubtitleItem, reqLang string) []rawSubtitleItem {
+func selectSubtitleItems(items []rawSubtitleItem, reqLang string) ([]rawSubtitleItem, bool) {
 	if reqLang == "all" {
-		return items
+		return items, false
 	}
 	if reqLang == "" {
 		for _, it := range items {
 			if equalFoldASCII(strings.TrimSpace(it.Lang), "es") {
-				return []rawSubtitleItem{it}
+				return []rawSubtitleItem{it}, false
 			}
 		}
-		return items[:1]
+		return items[:1], true
 	}
 	for _, it := range items {
 		if equalFoldASCII(strings.TrimSpace(it.Lang), reqLang) {
-			return []rawSubtitleItem{it}
+			return []rawSubtitleItem{it}, false
 		}
 	}
-	return nil
+	return nil, false
 }
 
 // ListPrograms returns a paginated page of RTVE programs.
@@ -780,8 +828,8 @@ func (c *Client) ListPrograms(ctx context.Context, opts ListOptions) (*ProgramLi
 	}
 
 	reportedPage := norm.Page
-	if page.Number > 0 {
-		reportedPage = page.Number
+	if page.Number != nil && *page.Number > 0 {
+		reportedPage = *page.Number
 	}
 	pi := PageInfo{
 		Page:          reportedPage,
@@ -793,8 +841,8 @@ func (c *Client) ListPrograms(ctx context.Context, opts ListOptions) (*ProgramLi
 		Returned:      len(programs),
 	}
 	var warnings []string
-	if page.Number > 0 && page.Number != norm.Page {
-		warnings = append(warnings, fmt.Sprintf("requested programs page %d, upstream returned page %d", norm.Page, page.Number))
+	if page.Number != nil && *page.Number > 0 && *page.Number != norm.Page {
+		warnings = append(warnings, fmt.Sprintf("requested programs page %d, upstream returned page %d", norm.Page, *page.Number))
 	}
 	if norm.Filter != "" {
 		pi.FilteredClientSide = true
@@ -866,16 +914,17 @@ func (c *Client) ListNews(ctx context.Context, opts ListOptions) (*NewsListResul
 		}
 	}
 
+	reportedOffset, warnings := validateOffsetPageMetadata("news", norm.Page, offset, page.Number, page.Offset)
+
 	pi := PageInfo{
 		Page:          norm.Page,
 		Size:          norm.Size,
-		Offset:        offset,
+		Offset:        reportedOffset,
 		Total:         page.Total,
 		TotalPages:    page.TotalPages,
 		FetchedOnPage: len(page.Items),
 		Returned:      len(articles),
 	}
-	var warnings []string
 	if norm.Filter != "" {
 		pi.FilteredClientSide = true
 		pi.FilterQuery = norm.Filter
@@ -891,59 +940,158 @@ func (c *Client) ListNews(ctx context.Context, opts ListOptions) (*NewsListResul
 	}, nil
 }
 
-// ListChannels returns RTVE broadcast channels (cadenas.json) or media groups (medios.json).
+// ListChannels returns RTVE broadcast channels (cadenas.json) or media groups (medios.json),
+// paginating across all catalog pages up to maxCatalogPages / maxCatalogItems and deduplicating by ID.
 func (c *Client) ListChannels(ctx context.Context, opts ChannelListOptions) (*ChannelListResult, error) {
 	norm, err := ValidateChannelListOptions(opts)
 	if err != nil {
 		return nil, err
 	}
-	endpoint := c.baseURL + "/api/cadenas.json"
+	baseEndpoint := c.baseURL + "/api/cadenas.json"
 	route := "channels_list"
 	kind := "channels"
 	if norm.Media {
-		endpoint = c.baseURL + "/api/medios.json"
+		baseEndpoint = c.baseURL + "/api/medios.json"
 		route = "media_list"
 		kind = "media"
 	}
 
-	body, err := c.getPayload(ctx, endpoint, route, "application/json", maxJSONBytes, true, false, false)
-	if err != nil {
-		return nil, err
-	}
-	page, err := decodeBoundedPage(body, maxCatalogItems, route, validateRawChannel)
-	if err != nil {
-		return nil, err
-	}
+	allChannels := make([]Channel, 0)
+	seenIDs := make(map[string]bool)
+	var (
+		upstreamTotal  *int
+		upstreamPages  *int
+		pagesFetched   int
+		partialCatalog bool
+		warnings       []string
+	)
 
-	foldedNeedle := foldText(norm.Filter)
-	channels := make([]Channel, 0, len(page.Items))
-	for _, item := range page.Items {
+	for pageNum := 1; pageNum <= maxCatalogPages; pageNum++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ch := normalizeChannel(item)
+		qs, _ := buildPagePaginationQuery(pageNum, catalogPageSize)
+		endpoint := baseEndpoint + "?" + qs
+		body, err := c.getPayload(ctx, endpoint, route, "application/json", maxJSONBytes, true, false, false)
+		if err != nil {
+			return nil, err
+		}
+		page, err := decodeBoundedPage(body, maxCatalogItems, route, validateRawChannel)
+		if err != nil {
+			return nil, err
+		}
+
+		if pageNum == 1 {
+			upstreamTotal = page.Total
+			upstreamPages = page.TotalPages
+			if page.Number != nil && *page.Number != 1 {
+				warnings = append(warnings, fmt.Sprintf("requested %s page 1, upstream returned page %d", kind, *page.Number))
+			}
+		}
+
+		if pageNum > 1 && page.Number != nil && *page.Number != pageNum {
+			partialCatalog = true
+			warnings = append(warnings, fmt.Sprintf("catalog pagination stopped: requested %s page %d, upstream returned page %d; results may be incomplete", kind, pageNum, *page.Number))
+			break
+		}
+		pagesFetched++
+
+		if len(page.Items) == 0 {
+			if pageNum > 1 && upstreamPages != nil && pageNum <= *upstreamPages {
+				partialCatalog = true
+				warnings = append(warnings, fmt.Sprintf("catalog pagination stopped early on %s page %d: upstream returned 0 items despite total_pages=%d; results may be incomplete", kind, pageNum, *upstreamPages))
+			}
+			break
+		}
+
+		addedThisPage := 0
+		hitItemCap := false
+		for _, item := range page.Items {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			ch := normalizeChannel(item)
+			canonID := canonicalNumericID(ch.ID)
+			if seenIDs[canonID] {
+				continue
+			}
+			if len(allChannels) >= maxCatalogItems {
+				hitItemCap = true
+				break
+			}
+			seenIDs[canonID] = true
+			allChannels = append(allChannels, ch)
+			addedThisPage++
+		}
+		if hitItemCap {
+			partialCatalog = true
+			warnings = append(warnings, fmt.Sprintf("catalog truncated at %d-item safety cap; some entries may be missing", maxCatalogItems))
+			break
+		}
+		if pageNum > 1 && addedThisPage == 0 {
+			partialCatalog = true
+			warnings = append(warnings, fmt.Sprintf("catalog pagination stopped on %s page %d: upstream returned only duplicate entries; results may be incomplete", kind, pageNum))
+			break
+		}
+
+		if upstreamPages != nil && *upstreamPages > 0 {
+			if pageNum >= *upstreamPages {
+				break
+			}
+			if pageNum == maxCatalogPages {
+				partialCatalog = true
+				warnings = append(warnings, fmt.Sprintf("catalog truncated at %d-page safety cap (upstream total_pages=%d); some entries may be missing", maxCatalogPages, *upstreamPages))
+				break
+			}
+			continue
+		}
+
+		// upstream totalPages is absent or 0: check whether the page filled its size or total exceeds fetched items.
+		effectivePageSize := catalogPageSize
+		if page.Size != nil && *page.Size > 0 {
+			effectivePageSize = *page.Size
+		}
+		if upstreamTotal != nil && len(allChannels) >= *upstreamTotal {
+			break
+		}
+		if len(page.Items) >= effectivePageSize {
+			partialCatalog = true
+			warnings = append(warnings, fmt.Sprintf("catalog may be incomplete: upstream omitted total_pages while page %d reached page size (%d); some entries may be missing", pageNum, effectivePageSize))
+		} else if upstreamTotal != nil && len(allChannels) < *upstreamTotal {
+			partialCatalog = true
+			warnings = append(warnings, fmt.Sprintf("catalog may be incomplete: fetched %d items but upstream reported total=%d without total_pages", len(allChannels), *upstreamTotal))
+		}
+		break
+	}
+
+	foldedNeedle := foldText(norm.Filter)
+	channels := make([]Channel, 0, len(allChannels))
+	for _, ch := range allChannels {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if matchesFolded(foldedNeedle, ch.Title, ch.UID, ch.Permalink, ch.ID) {
 			channels = append(channels, ch)
 		}
 	}
 
-	upstreamTotal := page.Total
-	if upstreamTotal == 0 && len(page.Items) > 0 {
-		upstreamTotal = len(page.Items)
-	}
 	res := &ChannelListResult{
-		Kind:         kind,
-		Count:        len(channels),
-		FetchedCount: len(page.Items),
-		Total:        upstreamTotal,
-		Channels:     channels,
-		Source:       sourceRTVE,
+		Kind:           kind,
+		Count:          len(channels),
+		FetchedCount:   len(allChannels),
+		PagesFetched:   pagesFetched,
+		Total:          upstreamTotal,
+		TotalPages:     upstreamPages,
+		PartialCatalog: partialCatalog,
+		Channels:       channels,
+		Warnings:       warnings,
+		Source:         sourceRTVE,
 	}
 	if norm.Filter != "" {
 		res.FilteredClientSide = true
 		res.FilterQuery = norm.Filter
 		res.FilterScope = "fetched_catalog"
-		res.Warnings = []string{catalogFilterNote}
+		res.Warnings = append(res.Warnings, catalogFilterNote)
 	}
 	return res, nil
 }

@@ -32,6 +32,12 @@ func newMockRTVEServer(t *testing.T, calls *atomic.Int32) *httptest.Server {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		switch r.URL.Path {
 		case "/api/videos.json":
+			if r.URL.Query().Get("offset") == "4" {
+				_, _ = w.Write([]byte(`{"page":{"items":[
+					{"id":"17364801","title":"Vivienda","description":"<p>Desc</p>","htmlUrl":"https://www.rtve.es/v/17364801/","publicationDate":"17-12-2026 15:00:00","duration":95000,"language":"es","programInfo":{"id":"1622","title":"Telediario 1"}}
+				],"number":1,"size":2,"offset":4,"total":96,"totalPages":48,"numElements":1}}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"page":{"items":[
 				{"id":"17364801","title":"Vivienda \u001b[31mROJO\u001b[0m \u202eBIDI","description":"<p>Desc</p>","htmlUrl":"https://www.rtve.es/v/17364801/","publicationDate":"17-12-2026 15:00:00","duration":95000,"language":"es","programInfo":{"id":"1622","title":"Telediario 1"}}
 			],"number":1,"size":20,"offset":0,"total":1,"totalPages":1,"numElements":1}}`))
@@ -66,6 +72,18 @@ func newMockRTVEServer(t *testing.T, calls *atomic.Int32) *httptest.Server {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"page": map[string]any{"items": items, "number": 1, "size": 21, "offset": 0, "total": 21, "totalPages": 1, "numElements": 21},
 			})
+		case "/api/videos/303030/subtitulos":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"page": map[string]any{
+					"items": []map[string]string{
+						{"src": srvURL + "/resources/vtt/7/0/empty.vtt", "lang": "en"},
+					},
+					"number": 1, "size": 1, "offset": 0, "total": 1, "totalPages": 1, "numElements": 1,
+				},
+			})
+		case "/resources/vtt/7/0/empty.vtt":
+			w.Header().Set("Content-Type", "text/vtt")
+			_, _ = w.Write([]byte("WEBVTT\n\nNOTE empty\n"))
 		case "/resources/vtt/7/0/1797517769707.vtt":
 			w.Header().Set("Content-Type", "text/vtt")
 			_, _ = w.Write([]byte("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHola RTVE\n"))
@@ -88,7 +106,7 @@ func newMockRTVEServer(t *testing.T, calls *atomic.Int32) *httptest.Server {
 		case "/api/medios.json":
 			_, _ = w.Write([]byte(`{"page":{"items":[
 				{"id":"850","uid":"MED_TVE","title":"TVE","permalink":"tve","htmlUrl":"https://www.rtve.es/television/"}
-			],"number":1,"size":20,"offset":0,"total":5,"totalPages":1,"numElements":1}}`))
+			],"number":1,"size":20,"offset":0,"totalPages":1,"numElements":1}}`))
 		default:
 			if strings.HasPrefix(r.URL.Path, "/resources/vtt/") {
 				w.Header().Set("Content-Type", "text/vtt")
@@ -169,7 +187,10 @@ func TestAppCommandsAndAuditRegressions(t *testing.T) {
 		{name: "program detail human", args: []string{"program", "1032696", "--human"}, wantCode: ExitOK, wantStdoutSub: "La historia"},
 		{name: "news human", args: []string{"news", "--human"}, wantCode: ExitOK, wantStdoutSub: "Titular"},
 		{name: "L05: channels --filter --human renders Note and fetched/upstream counts", args: []string{"channels", "--filter", "La", "--human"}, wantCode: ExitOK, wantStdoutSub: "Note: RTVE public REST endpoints"},
-		{name: "channels media json", args: []string{"channels", "--media"}, wantCode: ExitOK, wantStdoutSub: `"kind": "media"`},
+		{name: "channels media json omits absent total", args: []string{"channels", "--media"}, wantCode: ExitOK, wantStdoutSub: `"kind": "media"`, forbidStdout: `"total":`},
+		{name: "channels media human omits absent upstream total", args: []string{"channels", "--media", "--human"}, wantCode: ExitOK, wantStdoutSub: "RTVE Media Groups (showing 1 of 1 fetched)", forbidStdout: "upstream total"},
+		{name: "videos page 3 human renders remaining-from-offset and Note", args: []string{"videos", "--size", "2", "--page", "3", "--human"}, wantCode: ExitOK, wantStdoutSub: "upstream remaining from offset 96", forbidStdout: "upstream total"},
+		{name: "subtitles --human --text sends fallback and empty-cue warnings to stderr", args: []string{"subtitles", "303030", "--text", "--human"}, wantCode: ExitOK, wantStderrSub: "0 cues"},
 		{name: "mcp rejects args", args: []string{"mcp", "extra"}, wantCode: ExitUsage, wantStderrSub: "mcp does not accept arguments"},
 		{name: "mcp runs runner", args: []string{"mcp"}, wantCode: ExitOK, expectMCPCalls: 1},
 		{name: "stdout write failure returns exit 1", args: []string{"version"}, failStdout: true, wantCode: ExitUpstream, wantStderrSub: "ENOSPC"},

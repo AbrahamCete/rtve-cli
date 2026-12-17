@@ -15,6 +15,8 @@ const (
 	maxPageSize       = 60
 	maxPageNumber     = 10000
 	maxVTTTracks      = 20
+	maxCatalogPages   = 20
+	catalogPageSize   = maxPageSize
 	maxCatalogItems   = 500
 	maxSubtitleMeta   = 100
 	maxCuesPerTrack   = 50000
@@ -98,16 +100,18 @@ func isStrictDigitsID(s string) bool {
 
 // PageInfo describes pagination metadata returned by RTVE alongside client-side filter transparency.
 type PageInfo struct {
-	Page               int    `json:"page"`
-	Size               int    `json:"size"`
-	Offset             int    `json:"offset"`
-	Total              int    `json:"total"`
-	TotalPages         int    `json:"total_pages"`
-	FetchedOnPage      int    `json:"fetched_on_page"`
-	Returned           int    `json:"returned"`
-	FilteredClientSide bool   `json:"filtered_client_side,omitempty"`
-	FilterQuery        string `json:"filter_query,omitempty"`
-	FilterScope        string `json:"filter_scope,omitempty"`
+	Page                   int    `json:"page"`
+	Size                   int    `json:"size"`
+	Offset                 int    `json:"offset"`
+	Total                  *int   `json:"total,omitempty"`
+	TotalPages             *int   `json:"total_pages,omitempty"`
+	UpstreamRemainingTotal *int   `json:"upstream_remaining_total,omitempty"`
+	UpstreamRemainingPages *int   `json:"upstream_remaining_pages,omitempty"`
+	FetchedOnPage          int    `json:"fetched_on_page"`
+	Returned               int    `json:"returned"`
+	FilteredClientSide     bool   `json:"filtered_client_side,omitempty"`
+	FilterQuery            string `json:"filter_query,omitempty"`
+	FilterScope            string `json:"filter_scope,omitempty"`
 }
 
 // ProgramRef summarizes the parent program attached to a video.
@@ -243,7 +247,10 @@ type ChannelListResult struct {
 	Kind               string    `json:"kind"`
 	Count              int       `json:"count"`
 	FetchedCount       int       `json:"fetched_count"`
-	Total              int       `json:"total"`
+	PagesFetched       int       `json:"pages_fetched"`
+	Total              *int      `json:"total,omitempty"`
+	TotalPages         *int      `json:"total_pages,omitempty"`
+	PartialCatalog     bool      `json:"partial_catalog,omitempty"`
 	FilteredClientSide bool      `json:"filtered_client_side,omitempty"`
 	FilterQuery        string    `json:"filter_query,omitempty"`
 	FilterScope        string    `json:"filter_scope,omitempty"`
@@ -343,12 +350,12 @@ func (e *UpstreamError) Error() string {
 
 type rawPage[T any] struct {
 	Items       []T
-	Number      int
-	Size        int
-	Offset      int
-	Total       int
-	TotalPages  int
-	NumElements int
+	Number      *int
+	Size        *int
+	Offset      *int
+	Total       *int
+	TotalPages  *int
+	NumElements *int
 }
 
 type rawProgramInfo struct {

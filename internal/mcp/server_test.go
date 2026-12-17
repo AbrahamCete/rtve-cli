@@ -63,6 +63,10 @@ func newMCPMockServer(t *testing.T, slowDelay time.Duration, calls *atomic.Int32
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		switch r.URL.Path {
 		case "/api/videos.json":
+			if r.URL.Query().Get("offset") == "2" {
+				_, _ = w.Write([]byte(`{"page":{"items":[{"id":"17364802","title":"Video Page 2","publicationDate":"17-12-2026 15:00:00","duration":60000,"language":"es"}],"number":1,"size":2,"offset":2,"total":98,"totalPages":49,"numElements":1}}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"page":{"items":[{"id":"17364801","title":"Vivienda","publicationDate":"17-12-2026 15:00:00","duration":95000,"language":"es"}],"number":1,"size":2,"offset":0,"total":1,"totalPages":1,"numElements":1}}`))
 		case "/api/programas/1622/videos.json":
 			_, _ = w.Write([]byte(`{"page":{"items":[{"id":"17364801","title":"Vivienda TD1","publicationDate":"17-12-2026 15:00:00","duration":95000,"language":"es","programInfo":{"id":"1622","title":"Telediario 1"}}],"number":1,"size":2,"offset":0,"total":1,"totalPages":1,"numElements":1}}`))
@@ -92,7 +96,11 @@ func newMCPMockServer(t *testing.T, slowDelay time.Duration, calls *atomic.Int32
 		case "/api/noticias.json":
 			_, _ = w.Write([]byte(`{"page":{"items":[{"id":"16112592","title":"Titular RTVE","publicationDate":"17-12-2026 10:00:00","mainCategory":"Actualidad"}],"number":1,"size":2,"offset":0,"total":1,"totalPages":1,"numElements":1}}`))
 		case "/api/cadenas.json":
-			_, _ = w.Write([]byte(`{"page":{"items":[{"id":"310","uid":"CTV_LA2","title":"La 2","permalink":"la2"}],"number":1,"size":20,"offset":0,"total":1,"totalPages":1,"numElements":1}}`))
+			if r.URL.Query().Get("page") == "2" {
+				_, _ = w.Write([]byte(`{"page":{"items":[{"id":"350","uid":"RAD_R3","title":"Radio 3","permalink":"radio3"}],"number":2,"size":1,"offset":1,"total":2,"totalPages":2,"numElements":1}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"page":{"items":[{"id":"310","uid":"CTV_LA2","title":"La 2","permalink":"la2"}],"number":1,"size":1,"offset":0,"total":2,"totalPages":2,"numElements":1}}`))
 		case "/api/medios.json":
 			_, _ = w.Write([]byte(`{"page":{"items":[{"id":"850","uid":"MED_TVE","title":"TVE","permalink":"tve"}],"number":1,"size":20,"offset":0,"total":1,"totalPages":1,"numElements":1}}`))
 		default:
@@ -199,6 +207,33 @@ func TestMCPHandshakeAndAllSixTools(t *testing.T) {
 	txt := nfRes["content"].([]any)[0].(map[string]any)["text"].(string)
 	if !strings.Contains(txt, `"not_found"`) {
 		t.Fatalf("expected not_found code in tool error, got %s", txt)
+	}
+}
+
+func TestMCPPR355Remediations(t *testing.T) {
+	srv := newMCPMockServer(t, 0, nil)
+	defer srv.Close()
+	client := rtve.NewClient(rtve.WithBaseURL(srv.URL), rtve.WithRetryDelay(0))
+
+	resps := runSession(t, client,
+		initLine,
+		`{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"rtve_list_channels","arguments":{"filter":"Radio 3"}}}`,
+		`{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"rtve_list_videos","arguments":{"size":2,"page":2}}}`,
+	)
+	byID := map[string]map[string]any{}
+	for _, r := range resps {
+		b, _ := json.Marshal(r["id"])
+		byID[string(b)] = r
+	}
+
+	chTxt := byID["101"]["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(chTxt, `"Radio 3"`) || !strings.Contains(chTxt, `"pages_fetched": 2`) {
+		t.Fatalf("expected MCP rtve_list_channels to find Radio 3 across 2 pages, got: %s", chTxt)
+	}
+
+	vidTxt := byID["102"]["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(vidTxt, `"upstream_remaining_total": 98`) || strings.Contains(vidTxt, `"total":`) {
+		t.Fatalf("expected MCP rtve_list_videos page 2 to surface upstream_remaining_total without unqualified total, got: %s", vidTxt)
 	}
 }
 

@@ -116,13 +116,24 @@ func shortDate(rfc, raw string) string {
 	return fallbackDash(raw)
 }
 
+func formatPageTotalSuffix(p rtve.PageInfo) string {
+	if p.Total != nil {
+		return fmt.Sprintf("; upstream total %d", *p.Total)
+	}
+	if p.UpstreamRemainingTotal != nil {
+		return fmt.Sprintf("; upstream remaining from offset %d", *p.UpstreamRemainingTotal)
+	}
+	return ""
+}
+
 func renderVideosHuman(w io.Writer, res *rtve.VideoListResult) error {
 	var buf bytes.Buffer
-	header := fmt.Sprintf("RTVE Videos (page %d, size %d, showing %d of %d fetched; upstream total %d)",
-		res.Page.Page, res.Page.Size, res.Page.Returned, res.Page.FetchedOnPage, res.Page.Total)
+	totalSuffix := formatPageTotalSuffix(res.Page)
+	header := fmt.Sprintf("RTVE Videos (page %d, size %d, showing %d of %d fetched%s)",
+		res.Page.Page, res.Page.Size, res.Page.Returned, res.Page.FetchedOnPage, totalSuffix)
 	if res.ProgramID != "" {
-		header = fmt.Sprintf("RTVE Program %s Videos (page %d, size %d, showing %d of %d fetched; upstream total %d)",
-			sanitizeText(res.ProgramID), res.Page.Page, res.Page.Size, res.Page.Returned, res.Page.FetchedOnPage, res.Page.Total)
+		header = fmt.Sprintf("RTVE Program %s Videos (page %d, size %d, showing %d of %d fetched%s)",
+			sanitizeText(res.ProgramID), res.Page.Page, res.Page.Size, res.Page.Returned, res.Page.FetchedOnPage, totalSuffix)
 	}
 	fmt.Fprintln(&buf, header)
 	for _, warn := range res.Warnings {
@@ -214,8 +225,8 @@ func renderSubtitlesHuman(w io.Writer, res *rtve.SubtitlesResult, textOnly bool)
 
 func renderProgramsHuman(w io.Writer, res *rtve.ProgramListResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "RTVE Programs (page %d, size %d, showing %d of %d fetched; upstream total %d)\n",
-		res.Page.Page, res.Page.Size, res.Page.Returned, res.Page.FetchedOnPage, res.Page.Total)
+	fmt.Fprintf(&buf, "RTVE Programs (page %d, size %d, showing %d of %d fetched%s)\n",
+		res.Page.Page, res.Page.Size, res.Page.Returned, res.Page.FetchedOnPage, formatPageTotalSuffix(res.Page))
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Note: %s\n", sanitizeText(warn))
 	}
@@ -266,8 +277,8 @@ func renderProgramDetailHuman(w io.Writer, p *rtve.Program) error {
 
 func renderNewsHuman(w io.Writer, res *rtve.NewsListResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "RTVE News (page %d, size %d, showing %d of %d fetched; upstream total %d)\n",
-		res.Page.Page, res.Page.Size, res.Page.Returned, res.Page.FetchedOnPage, res.Page.Total)
+	fmt.Fprintf(&buf, "RTVE News (page %d, size %d, showing %d of %d fetched%s)\n",
+		res.Page.Page, res.Page.Size, res.Page.Returned, res.Page.FetchedOnPage, formatPageTotalSuffix(res.Page))
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Note: %s\n", sanitizeText(warn))
 	}
@@ -295,7 +306,11 @@ func renderChannelsHuman(w io.Writer, res *rtve.ChannelListResult) error {
 	if res.Kind == "media" {
 		label = "Media Groups"
 	}
-	fmt.Fprintf(&buf, "RTVE %s (showing %d of %d fetched; upstream total %d)\n", label, res.Count, res.FetchedCount, res.Total)
+	totalSuffix := ""
+	if res.Total != nil {
+		totalSuffix = fmt.Sprintf("; upstream total %d", *res.Total)
+	}
+	fmt.Fprintf(&buf, "RTVE %s (showing %d of %d fetched%s)\n", label, res.Count, res.FetchedCount, totalSuffix)
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Note: %s\n", sanitizeText(warn))
 	}

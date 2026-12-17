@@ -1280,7 +1280,7 @@ func listTools() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "rtve_list_videos",
-			Description: "List RTVE videos (globally or for one numeric program_id) using offset-based pagination (offset=(page-1)*size) and optional client-side filtering of the fetched page.",
+			Description: "List RTVE videos (globally or for one numeric program_id) using offset-based pagination (offset=(page-1)*size; for offset>0 RTVE returns remaining counts surfaced as upstream_remaining_total/upstream_remaining_pages) and optional client-side filtering of the fetched page.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1308,7 +1308,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "rtve_get_subtitles",
-			Description: "Download and parse same-origin WebVTT subtitle tracks for an RTVE video (es, en, gl, ca, eu, es-419, or 'all', up to 20 tracks / 16 MiB total / 50,000 cues per track). Returns structured cues and plain transcript text, or not_found if the video has no subtitle tracks.",
+			Description: "Download and parse same-origin WebVTT subtitle tracks for an RTVE video (es, en, gl, ca, eu, es-419, or 'all', up to 20 tracks / 16 MiB total / 50,000 cues per track). Returns structured cues and plain transcript text (with warnings on default 'es' fallback or 0-cue VTT tracks), or not_found if the video has no subtitle tracks.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1351,7 +1351,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "rtve_list_channels",
-			Description: "List RTVE broadcast channels (cadenas.json) or media groups (medios.json when media=true), optionally filtered client-side on the fetched catalog.",
+			Description: "List RTVE broadcast channels (cadenas.json) or media groups (medios.json when media=true), paginating across catalog pages (up to 20 pages / 500 items, deduplicated by ID) with optional client-side filtering.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,

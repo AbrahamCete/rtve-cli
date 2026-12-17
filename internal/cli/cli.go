@@ -711,6 +711,7 @@ func commandHelpText(cmd string) (string, bool) {
 	case "videos":
 		return "Usage: rtve videos [--size 1..60] [--page 1..10000] [--program <id>] [--filter <text>] [--human] [--timeout 25s]\n" +
 			"List RTVE videos (default size 20, page 1). Pagination sends size & offset=(page-1)*size.\n" +
+			"Note: when offset > 0, RTVE reports remaining items/pages from offset (surfaced as upstream_remaining_total/upstream_remaining_pages with a warning).\n" +
 			"Note: --filter (max 200 chars) filters the fetched page client-side (RTVE ignores server-side search).\n", true
 	case "video":
 		return "Usage: rtve video <id> [--human] [--timeout 25s]\n" +
@@ -718,8 +719,8 @@ func commandHelpText(cmd string) (string, bool) {
 	case "subtitles":
 		return "Usage: rtve subtitles <video-id> [--lang <code|all>] [--text] [--human] [--timeout 25s]\n" +
 			"Download and parse same-origin WebVTT subtitle tracks from RTVE (/resources/vtt/*.vtt).\n" +
-			"Defaults to 'es' if available (otherwise first track); --lang all downloads up to 20 tracks (16 MiB total cap).\n" +
-			"Use --text to omit per-cue timestamps (truncation warnings go to stderr in --human --text mode).\n", true
+			"Defaults to 'es' if available (otherwise falls back to first track with a warning); --lang all downloads up to 20 tracks (16 MiB total cap).\n" +
+			"Use --text to omit per-cue timestamps (warnings go to stderr in --human --text mode).\n", true
 	case "programs":
 		return "Usage: rtve programs [--size 1..60] [--page 1..10000] [--filter <text>] [--human] [--timeout 25s]\n" +
 			"List RTVE programs (default size 20, page 1). Pagination sends page=N&size=S (programas.json ignores offset).\n" +
@@ -733,7 +734,7 @@ func commandHelpText(cmd string) (string, bool) {
 			"Note: --filter (max 200 chars) filters the fetched page client-side.\n", true
 	case "channels":
 		return "Usage: rtve channels [--media] [--filter <text>] [--human] [--timeout 25s]\n" +
-			"List RTVE broadcast channels (cadenas.json) or media groups (--media -> medios.json).\n" +
+			"List RTVE broadcast channels (cadenas.json) or media groups (--media -> medios.json), paginating across catalog pages (up to 20 pages / 500 items).\n" +
 			"Note: --filter (max 200 chars) filters the fetched catalog client-side.\n", true
 	case "mcp":
 		return "Usage: rtve mcp\nRun the strictly read-only JSON-RPC 2.0 MCP server over stdin/stdout.\n", true
