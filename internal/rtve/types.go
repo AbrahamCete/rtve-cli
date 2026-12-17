@@ -10,18 +10,51 @@ import (
 )
 
 const (
-	sourceRTVE       = "RTVE — Public REST API (www.rtve.es/api)"
-	defaultPageSize  = 20
-	maxPageSize      = 60
-	maxPageNumber    = 10000
-	maxVTTTracks     = 20
-	clientFilterNote = "RTVE public REST endpoints ignore server-side q/search parameters; --filter filters only the currently fetched page client-side."
+	sourceRTVE        = "RTVE — Public REST API (www.rtve.es/api)"
+	defaultPageSize   = 20
+	maxPageSize       = 60
+	maxPageNumber     = 10000
+	maxVTTTracks      = 20
+	maxCatalogItems   = 500
+	maxSubtitleMeta   = 100
+	maxCuesPerTrack   = 50000
+	MaxFilterRunes    = 200
+	clientFilterNote  = "RTVE public REST endpoints ignore server-side q/search parameters; --filter filters only the currently fetched page client-side."
+	catalogFilterNote = "RTVE public REST endpoints ignore server-side search parameters; --filter filters only the fetched catalog client-side."
 )
 
-// FlexString unmarshals a JSON string, integer, or null into a string.
-type FlexString string
+// FlexID unmarshals a required RTVE numeric resource ID from a JSON string of ASCII digits
+// or an exact non-negative JSON integer, rejecting floats, negative numbers, null, or blank strings.
+type FlexID string
 
-func (f *FlexString) UnmarshalJSON(data []byte) error {
+func (f *FlexID) UnmarshalJSON(data []byte) error {
+	trimmed := trimJSONWhitespace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("id must not be null")
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return fmt.Errorf("invalid string id")
+		}
+		if !isStrictDigitsID(s) {
+			return fmt.Errorf("invalid numeric string id %q", s)
+		}
+		*f = FlexID(s)
+		return nil
+	}
+	n, err := ParseExactJSONInt64(trimmed)
+	if err != nil || n < 0 {
+		return fmt.Errorf("id must be a non-negative integer")
+	}
+	*f = FlexID(strconv.FormatInt(n, 10))
+	return nil
+}
+
+// OptionalFlexID unmarshals an optional nested RTVE numeric ID (allowing null or empty string).
+type OptionalFlexID string
+
+func (f *OptionalFlexID) UnmarshalJSON(data []byte) error {
 	trimmed := trimJSONWhitespace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		*f = ""
@@ -30,20 +63,37 @@ func (f *FlexString) UnmarshalJSON(data []byte) error {
 	if trimmed[0] == '"' {
 		var s string
 		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return err
+			return fmt.Errorf("invalid string id")
 		}
-		*f = FlexString(s)
+		s = strings.TrimSpace(s)
+		if s == "" {
+			*f = ""
+			return nil
+		}
+		if !isStrictDigitsID(s) {
+			return fmt.Errorf("invalid numeric string id %q", s)
+		}
+		*f = OptionalFlexID(s)
 		return nil
 	}
-	if (trimmed[0] >= '0' && trimmed[0] <= '9') || trimmed[0] == '-' {
-		var n json.Number
-		if err := json.Unmarshal(trimmed, &n); err != nil {
-			return err
-		}
-		*f = FlexString(n.String())
-		return nil
+	n, err := ParseExactJSONInt64(trimmed)
+	if err != nil || n < 0 {
+		return fmt.Errorf("id must be a non-negative integer")
 	}
-	return fmt.Errorf("expected string, number, or null")
+	*f = OptionalFlexID(strconv.FormatInt(n, 10))
+	return nil
+}
+
+func isStrictDigitsID(s string) bool {
+	if len(s) == 0 || len(s) > 20 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // PageInfo describes pagination metadata returned by RTVE alongside client-side filter transparency.
@@ -192,10 +242,13 @@ type Channel struct {
 type ChannelListResult struct {
 	Kind               string    `json:"kind"`
 	Count              int       `json:"count"`
+	FetchedCount       int       `json:"fetched_count"`
 	Total              int       `json:"total"`
 	FilteredClientSide bool      `json:"filtered_client_side,omitempty"`
 	FilterQuery        string    `json:"filter_query,omitempty"`
+	FilterScope        string    `json:"filter_scope,omitempty"`
 	Channels           []Channel `json:"channels"`
+	Warnings           []string  `json:"warnings,omitempty"`
 	Source             string    `json:"source"`
 }
 
@@ -252,7 +305,7 @@ type ChannelListOptions struct {
 
 // SubtitleOptions controls subtitle language selection and output granularity.
 type SubtitleOptions struct {
-	Lang     string // "", "es", "en", "gl", "ca", "eu", or "all"
+	Lang     string // "", "es", "en", "gl", "ca", "eu", "es-419", or "all"
 	TextOnly bool
 }
 
@@ -288,25 +341,20 @@ func (e *UpstreamError) Error() string {
 	return fmt.Sprintf("upstream error (HTTP %d)", e.StatusCode)
 }
 
-// Raw RTVE JSON wire envelopes.
-type rawEnvelope[T any] struct {
-	Page *rawPage[T] `json:"page"`
-}
-
 type rawPage[T any] struct {
-	Items       []T `json:"items"`
-	Number      int `json:"number"`
-	Size        int `json:"size"`
-	Offset      int `json:"offset"`
-	Total       int `json:"total"`
-	TotalPages  int `json:"totalPages"`
-	NumElements int `json:"numElements"`
+	Items       []T
+	Number      int
+	Size        int
+	Offset      int
+	Total       int
+	TotalPages  int
+	NumElements int
 }
 
 type rawProgramInfo struct {
-	ID      FlexString `json:"id"`
-	Title   string     `json:"title"`
-	HTMLURL string     `json:"htmlUrl"`
+	ID      OptionalFlexID `json:"id"`
+	Title   string         `json:"title"`
+	HTMLURL string         `json:"htmlUrl"`
 }
 
 type rawPubState struct {
@@ -315,15 +363,15 @@ type rawPubState struct {
 }
 
 type rawChannelRef struct {
-	ID        FlexString `json:"id"`
-	UID       string     `json:"uid"`
-	Title     string     `json:"title"`
-	Permalink string     `json:"permalink"`
-	HTMLURL   string     `json:"htmlUrl"`
+	ID        OptionalFlexID `json:"id"`
+	UID       string         `json:"uid"`
+	Title     string         `json:"title"`
+	Permalink string         `json:"permalink"`
+	HTMLURL   string         `json:"htmlUrl"`
 }
 
 type rawVideo struct {
-	ID               FlexString      `json:"id"`
+	ID               FlexID          `json:"id"`
 	Title            string          `json:"title"`
 	LongTitle        string          `json:"longTitle"`
 	ShortTitle       string          `json:"shortTitle"`
@@ -343,7 +391,7 @@ type rawVideo struct {
 }
 
 type rawProgram struct {
-	ID               FlexString     `json:"id"`
+	ID               FlexID         `json:"id"`
 	UID              string         `json:"uid"`
 	Name             string         `json:"name"`
 	Title            string         `json:"title"`
@@ -369,7 +417,7 @@ type rawSign struct {
 }
 
 type rawNews struct {
-	ID               FlexString   `json:"id"`
+	ID               FlexID       `json:"id"`
 	Title            string       `json:"title"`
 	LongTitle        string       `json:"longTitle"`
 	AnteTitle        string       `json:"anteTitle"`
@@ -388,14 +436,14 @@ type rawNews struct {
 }
 
 type rawChannel struct {
-	ID           FlexString `json:"id"`
-	UID          string     `json:"uid"`
-	Title        string     `json:"title"`
-	Permalink    string     `json:"permalink"`
-	HTMLURL      string     `json:"htmlUrl"`
-	HTMLShortURL string     `json:"htmlShortUrl"`
-	MedioRef     string     `json:"medioRef"`
-	URI          string     `json:"uri"`
+	ID           FlexID `json:"id"`
+	UID          string `json:"uid"`
+	Title        string `json:"title"`
+	Permalink    string `json:"permalink"`
+	HTMLURL      string `json:"htmlUrl"`
+	HTMLShortURL string `json:"htmlShortUrl"`
+	MedioRef     string `json:"medioRef"`
+	URI          string `json:"uri"`
 }
 
 type rawSubtitleItem struct {

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -26,20 +27,54 @@ func loadMadridLocation() *time.Location {
 }
 
 // ValidateID strictly validates numeric RTVE resource identifiers before any HTTP I/O.
+// Rejects leading/trailing whitespace, non-ASCII characters, or lengths > 20 digits.
 func ValidateID(raw, label string) (string, error) {
-	id := strings.TrimSpace(raw)
-	if id == "" {
+	if raw == "" {
 		return "", &ValidationError{Message: fmt.Sprintf("%s must not be empty", label)}
 	}
-	if len(id) > 20 {
-		return "", &ValidationError{Message: fmt.Sprintf("%s %q is too long (max 20 digits)", label, id)}
+	if raw != strings.TrimSpace(raw) {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s %q: must not contain leading or trailing whitespace", label, raw)}
 	}
-	for i := 0; i < len(id); i++ {
-		if id[i] < '0' || id[i] > '9' {
-			return "", &ValidationError{Message: fmt.Sprintf("invalid %s %q: must contain only ASCII digits", label, id)}
+	if len(raw) > 20 {
+		return "", &ValidationError{Message: fmt.Sprintf("%s %q is too long (max 20 digits)", label, raw)}
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return "", &ValidationError{Message: fmt.Sprintf("invalid %s %q: must contain only ASCII digits", label, raw)}
 		}
 	}
-	return id, nil
+	return raw, nil
+}
+
+// canonicalNumericID normalizes leading zeros so "007" and "7" compare identically.
+func canonicalNumericID(id string) string {
+	trimmed := strings.TrimLeft(id, "0")
+	if trimmed == "" {
+		return "0"
+	}
+	return trimmed
+}
+
+// ValidateFilter validates an optional client-side filter query.
+// When strictRaw is true (MCP), leading/trailing whitespace is rejected before trimming.
+func ValidateFilter(raw string, strictRaw bool) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if strictRaw && trimmed != raw {
+		return "", &ValidationError{Message: "filter must not contain leading or trailing whitespace"}
+	}
+	if trimmed == "" {
+		return "", &ValidationError{Message: "filter must not be blank"}
+	}
+	if utf8.RuneCountInString(trimmed) > MaxFilterRunes {
+		return "", &ValidationError{Message: fmt.Sprintf("filter exceeds maximum length of %d characters", MaxFilterRunes)}
+	}
+	if foldText(trimmed) == "" {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid filter %q: must contain at least one letter or digit", trimmed)}
+	}
+	return trimmed, nil
 }
 
 // ValidateListOptions validates and normalizes pagination and client-side filter options.
@@ -57,10 +92,11 @@ func ValidateListOptions(opts ListOptions) (ListOptions, error) {
 	if out.Page < 1 || out.Page > maxPageNumber {
 		return out, &ValidationError{Message: fmt.Sprintf("page must be between 1 and %d", maxPageNumber)}
 	}
-	out.Filter = strings.TrimSpace(out.Filter)
-	if out.Filter != "" && foldText(out.Filter) == "" {
-		return out, &ValidationError{Message: fmt.Sprintf("invalid filter %q: must contain letters or digits", out.Filter)}
+	f, err := ValidateFilter(out.Filter, false)
+	if err != nil {
+		return out, err
 	}
+	out.Filter = f
 	return out, nil
 }
 
@@ -74,7 +110,7 @@ func ValidateVideoListOptions(opts VideoListOptions) (VideoListOptions, error) {
 		Size:      base.Size,
 		Page:      base.Page,
 		Filter:    base.Filter,
-		ProgramID: strings.TrimSpace(opts.ProgramID),
+		ProgramID: opts.ProgramID,
 	}
 	if out.ProgramID != "" {
 		id, err := ValidateID(out.ProgramID, "program_id")
@@ -89,31 +125,76 @@ func ValidateVideoListOptions(opts VideoListOptions) (VideoListOptions, error) {
 // ValidateChannelListOptions validates channel listing options.
 func ValidateChannelListOptions(opts ChannelListOptions) (ChannelListOptions, error) {
 	out := opts
-	out.Filter = strings.TrimSpace(out.Filter)
-	if out.Filter != "" && foldText(out.Filter) == "" {
-		return out, &ValidationError{Message: fmt.Sprintf("invalid filter %q: must contain letters or digits", out.Filter)}
+	f, err := ValidateFilter(out.Filter, false)
+	if err != nil {
+		return out, err
 	}
+	out.Filter = f
 	return out, nil
 }
 
-// ValidateLang validates an optional subtitle language code ("", "all", or BCP-47-like ASCII tag).
+// ValidateLang validates an optional subtitle language selector ("", "all", or ASCII language tag
+// matching [a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,4})?, e.g. es, en, gl, ca, eu, es-419).
+// Checks raw ASCII characters BEFORE lowercasing so non-ASCII lookalikes like "İE" are rejected.
 func ValidateLang(raw string) (string, error) {
-	lang := strings.ToLower(strings.TrimSpace(raw))
-	if lang == "" || lang == "all" {
-		return lang, nil
+	if raw == "" {
+		return "", nil
 	}
-	if len(lang) < 2 || len(lang) > 12 {
-		return "", &ValidationError{Message: fmt.Sprintf("invalid language code %q", raw)}
+	return validateLangRaw(raw, false)
+}
+
+// ValidateLangStrict validates a non-empty MCP subtitle language selector matching
+// lowercase ^(all|[a-z]{2,3}(-[a-z0-9]{2,4})?)$ with no leading/trailing whitespace.
+func ValidateLangStrict(raw string) (string, error) {
+	if raw == "" {
+		return "", &ValidationError{Message: "lang must not be empty"}
 	}
-	for i := 0; i < len(lang); i++ {
-		c := lang[i]
-		isLetter := c >= 'a' && c <= 'z'
-		isHyphen := c == '-' && i > 0 && i < len(lang)-1
-		if !isLetter && !isHyphen {
-			return "", &ValidationError{Message: fmt.Sprintf("invalid language code %q: use an ISO code like es, en, gl, ca, eu, or 'all'", raw)}
+	return validateLangRaw(raw, true)
+}
+
+func validateLangRaw(raw string, lowercaseOnly bool) (string, error) {
+	if raw != strings.TrimSpace(raw) {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid language code %q: must not contain whitespace", raw)}
+	}
+	// Reject any non-ASCII byte before any case folding (e.g. Turkish dotted İ).
+	for i := 0; i < len(raw); i++ {
+		if raw[i] >= 0x80 {
+			return "", &ValidationError{Message: fmt.Sprintf("invalid language code %q: must be ASCII (e.g. es, en, gl, ca, eu, es-419, or 'all')", raw)}
+		}
+		if lowercaseOnly && raw[i] >= 'A' && raw[i] <= 'Z' {
+			return "", &ValidationError{Message: fmt.Sprintf("invalid language code %q: must be lowercase (e.g. es, en, gl, ca, eu, es-419, or 'all')", raw)}
 		}
 	}
-	return lang, nil
+	lower := strings.ToLower(raw)
+	if lower == "all" {
+		return "all", nil
+	}
+	parts := strings.Split(lower, "-")
+	if len(parts) > 2 {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid language code %q: expected 2-3 letter ISO code with optional 2-4 char subtag (e.g. es, en, gl, ca, eu, es-419) or 'all'", raw)}
+	}
+	primary := parts[0]
+	if len(primary) < 2 || len(primary) > 3 {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid language code %q: primary language tag must be 2-3 ASCII letters", raw)}
+	}
+	for i := 0; i < len(primary); i++ {
+		if primary[i] < 'a' || primary[i] > 'z' {
+			return "", &ValidationError{Message: fmt.Sprintf("invalid language code %q: primary language tag must contain only ASCII letters", raw)}
+		}
+	}
+	if len(parts) == 2 {
+		sub := parts[1]
+		if len(sub) < 2 || len(sub) > 4 {
+			return "", &ValidationError{Message: fmt.Sprintf("invalid language code %q: region/variant subtag must be 2-4 ASCII letters or digits", raw)}
+		}
+		for i := 0; i < len(sub); i++ {
+			c := sub[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+				return "", &ValidationError{Message: fmt.Sprintf("invalid language code %q: subtag must contain only ASCII letters or digits", raw)}
+			}
+		}
+	}
+	return lower, nil
 }
 
 // parseMadridDate parses RTVE's "dd-MM-yyyy HH:mm:ss" wall clock in Europe/Madrid to RFC 3339.
@@ -128,7 +209,6 @@ func parseMadridDate(raw string) string {
 	if err != nil {
 		return ""
 	}
-	// Verify wall clock round-trip to avoid silently accepting nonexistent spring-forward times.
 	if t.Format("02-01-2006 15:04:05") != s {
 		return ""
 	}
@@ -151,11 +231,9 @@ func stripHTML(raw string) string {
 			b.WriteByte(' ')
 			continue
 		}
-		if c == '>' {
-			if inTag {
-				inTag = false
-				continue
-			}
+		if c == '>' && inTag {
+			inTag = false
+			continue
 		}
 		if !inTag {
 			b.WriteByte(c)
@@ -200,16 +278,13 @@ func foldText(s string) string {
 	return collapseWhitespace(b.String())
 }
 
-func matchesFilter(needle string, fields ...string) bool {
-	if needle == "" {
-		return true
-	}
-	fn := foldText(needle)
-	if fn == "" {
+// matchesFolded matches a pre-folded needle against one or more candidate strings.
+func matchesFolded(foldedNeedle string, fields ...string) bool {
+	if foldedNeedle == "" {
 		return true
 	}
 	for _, f := range fields {
-		if f != "" && strings.Contains(foldText(f), fn) {
+		if f != "" && strings.Contains(foldText(f), foldedNeedle) {
 			return true
 		}
 	}
@@ -253,7 +328,7 @@ func normalizeVideo(r rawVideo) Video {
 	emRaw := strings.TrimSpace(r.DateOfEmission)
 	expRaw := strings.TrimSpace(r.ExpirationDate)
 	return Video{
-		ID:                 strings.TrimSpace(string(r.ID)),
+		ID:                 string(r.ID),
 		Title:              title,
 		LongTitle:          strings.TrimSpace(r.LongTitle),
 		ShortTitle:         strings.TrimSpace(r.ShortTitle),
@@ -298,7 +373,7 @@ func normalizeProgram(r rawProgram) Program {
 	pubRaw := strings.TrimSpace(r.PublicationDate)
 	modRaw := strings.TrimSpace(r.ModificationDate)
 	return Program{
-		ID:                  strings.TrimSpace(string(r.ID)),
+		ID:                  string(r.ID),
 		UID:                 strings.TrimSpace(r.UID),
 		Name:                strings.TrimSpace(r.Name),
 		Title:               title,
@@ -337,7 +412,7 @@ func normalizeNews(r rawNews) NewsArticle {
 	pubRaw := strings.TrimSpace(r.PublicationDate)
 	modRaw := strings.TrimSpace(r.ModificationDate)
 	return NewsArticle{
-		ID:                  strings.TrimSpace(string(r.ID)),
+		ID:                  string(r.ID),
 		Title:               title,
 		LongTitle:           strings.TrimSpace(r.LongTitle),
 		AnteTitle:           strings.TrimSpace(r.AnteTitle),
@@ -359,7 +434,7 @@ func normalizeNews(r rawNews) NewsArticle {
 
 func normalizeChannel(r rawChannel) Channel {
 	return Channel{
-		ID:           strings.TrimSpace(string(r.ID)),
+		ID:           string(r.ID),
 		UID:          strings.TrimSpace(r.UID),
 		Title:        strings.TrimSpace(r.Title),
 		Permalink:    strings.TrimSpace(r.Permalink),

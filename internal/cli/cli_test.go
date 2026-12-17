@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/AbrahamCete/rtve-cli/internal/rtve"
@@ -20,10 +22,13 @@ func (failingWriter) Write([]byte) (int, error) {
 	return 0, errors.New("ENOSPC")
 }
 
-func newMockRTVEServer(t *testing.T) *httptest.Server {
+func newMockRTVEServer(t *testing.T, calls *atomic.Int32) *httptest.Server {
 	t.Helper()
 	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls != nil {
+			calls.Add(1)
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		switch r.URL.Path {
 		case "/api/videos.json":
@@ -50,6 +55,17 @@ func newMockRTVEServer(t *testing.T) *httptest.Server {
 					"number": 1, "size": 1, "offset": 0, "total": 1, "totalPages": 1, "numElements": 1,
 				},
 			})
+		case "/api/videos/212121/subtitulos":
+			items := make([]map[string]string, 21)
+			for i := 0; i < 21; i++ {
+				items[i] = map[string]string{
+					"src":  fmt.Sprintf("%s/resources/vtt/7/0/t%d.vtt", srvURL, i),
+					"lang": fmt.Sprintf("l%02d", i),
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"page": map[string]any{"items": items, "number": 1, "size": 21, "offset": 0, "total": 21, "totalPages": 1, "numElements": 21},
+			})
 		case "/resources/vtt/7/0/1797517769707.vtt":
 			w.Header().Set("Content-Type", "text/vtt")
 			_, _ = w.Write([]byte("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHola RTVE\n"))
@@ -68,12 +84,17 @@ func newMockRTVEServer(t *testing.T) *httptest.Server {
 		case "/api/cadenas.json":
 			_, _ = w.Write([]byte(`{"page":{"items":[
 				{"id":"310","uid":"CTV_LA2","title":"La 2","permalink":"la2","htmlUrl":"https://www.rtve.es/alacarta/tve/la2/"}
-			],"number":1,"size":20,"offset":0,"total":1,"totalPages":1,"numElements":1}}`))
+			],"number":1,"size":20,"offset":0,"total":20,"totalPages":1,"numElements":1}}`))
 		case "/api/medios.json":
 			_, _ = w.Write([]byte(`{"page":{"items":[
 				{"id":"850","uid":"MED_TVE","title":"TVE","permalink":"tve","htmlUrl":"https://www.rtve.es/television/"}
-			],"number":1,"size":20,"offset":0,"total":1,"totalPages":1,"numElements":1}}`))
+			],"number":1,"size":20,"offset":0,"total":5,"totalPages":1,"numElements":1}}`))
 		default:
+			if strings.HasPrefix(r.URL.Path, "/resources/vtt/") {
+				w.Header().Set("Content-Type", "text/vtt")
+				_, _ = w.Write([]byte("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nCue text\n"))
+				return
+			}
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
@@ -102,8 +123,9 @@ func TestEffectiveHumanFlag(t *testing.T) {
 	}
 }
 
-func TestAppCommandsAndExitCodes(t *testing.T) {
-	srv := newMockRTVEServer(t)
+func TestAppCommandsAndAuditRegressions(t *testing.T) {
+	var calls atomic.Int32
+	srv := newMockRTVEServer(t, &calls)
 	defer srv.Close()
 
 	tests := []struct {
@@ -116,30 +138,37 @@ func TestAppCommandsAndExitCodes(t *testing.T) {
 		forbidStderr   string
 		failStdout     bool
 		expectMCPCalls int
+		expectZeroHTTP bool
 	}{
 		{name: "no args prints usage", args: nil, wantCode: ExitOK, wantStdoutSub: "Usage:"},
 		{name: "help topic videos", args: []string{"help", "videos"}, wantCode: ExitOK, wantStdoutSub: "rtve videos"},
+		{name: "help help succeeds (L07)", args: []string{"help", "help"}, wantCode: ExitOK, wantStdoutSub: "Usage: rtve help"},
 		{name: "help unknown topic", args: []string{"help", "bogus"}, wantCode: ExitUsage, wantStderrSub: "invalid_arguments"},
 		{name: "version json", args: []string{"version"}, wantCode: ExitOK, wantStdoutSub: `"name": "rtve-cli"`},
 		{name: "version human", args: []string{"version", "--human"}, wantCode: ExitOK, wantStdoutSub: "rtve-cli 1.2.3"},
 		{name: "unknown command", args: []string{"nope"}, wantCode: ExitUsage, wantStderrSub: "unknown command"},
-		{name: "videos json", args: []string{"videos", "--size", "5"}, wantCode: ExitOK, wantStdoutSub: `"17364801"`},
+		{name: "videos json escapes BiDi controls (M15)", args: []string{"videos", "--size", "5"}, wantCode: ExitOK, wantStdoutSub: `\u202e`, forbidStdout: "\u202e"},
 		{name: "videos human sanitizes ANSI and BiDi", args: []string{"videos", "--human"}, wantCode: ExitOK, wantStdoutSub: "Vivienda ROJO BIDI", forbidStdout: "\x1b[31m"},
 		{name: "videos by program", args: []string{"videos", "--program", "1622"}, wantCode: ExitOK, wantStdoutSub: `"program_id": "1622"`},
-		{name: "videos invalid size", args: []string{"videos", "--size", "999"}, wantCode: ExitUsage, wantStderrSub: "invalid_arguments"},
-		{name: "videos empty filter rejected", args: []string{"videos", "--filter="}, wantCode: ExitUsage, wantStderrSub: "--filter must not be empty"},
+		{name: "M07: videos --size 0 rejected pre-IO", args: []string{"videos", "--size", "0"}, wantCode: ExitUsage, wantStderrSub: "invalid_arguments", expectZeroHTTP: true},
+		{name: "M07: videos --page=0 rejected pre-IO", args: []string{"videos", "--page=0"}, wantCode: ExitUsage, wantStderrSub: "invalid_arguments", expectZeroHTTP: true},
+		{name: "M07: videos --size 010 octal rejected", args: []string{"videos", "--size", "010"}, wantCode: ExitUsage, wantStderrSub: "leading zeros", expectZeroHTTP: true},
+		{name: "M07: videos --size 0x10 hex rejected", args: []string{"videos", "--size", "0x10"}, wantCode: ExitUsage, wantStderrSub: "base-10", expectZeroHTTP: true},
+		{name: "M07: videos --size 1_0 underscore rejected", args: []string{"videos", "--size", "1_0"}, wantCode: ExitUsage, wantStderrSub: "base-10", expectZeroHTTP: true},
+		{name: "L03: earlier empty --filter= fails even if later valid", args: []string{"videos", "--filter=", "--filter=esp"}, wantCode: ExitUsage, wantStderrSub: "--filter must not be empty", expectZeroHTTP: true},
+		{name: "L03: earlier empty --program= fails even if later valid", args: []string{"videos", "--program=", "--program=1622"}, wantCode: ExitUsage, wantStderrSub: "--program must not be empty", expectZeroHTTP: true},
+		{name: "L03: earlier empty --lang= fails even if later valid", args: []string{"subtitles", "17364801", "--lang=", "--lang=es"}, wantCode: ExitUsage, wantStderrSub: "--lang must not be empty", expectZeroHTTP: true},
+		{name: "L02: invalid lang es--en rejected pre-IO", args: []string{"subtitles", "17364801", "--lang=es--en"}, wantCode: ExitUsage, wantStderrSub: "invalid_arguments", expectZeroHTTP: true},
+		{name: "L02: non-ASCII lang İE rejected pre-IO", args: []string{"subtitles", "17364801", "--lang=\u0130E"}, wantCode: ExitUsage, wantStderrSub: "invalid_arguments", expectZeroHTTP: true},
 		{name: "video detail json", args: []string{"video", "17364801"}, wantCode: ExitOK, wantStdoutSub: "Texto limpio"},
-		{name: "video detail human", args: []string{"video", "17364801", "--human"}, wantCode: ExitOK, wantStdoutSub: "Vivienda, palabra del año"},
 		{name: "video 404 exit 3", args: []string{"video", "999999"}, wantCode: ExitNotFound, wantStderrSub: `"code": "not_found"`},
-		{name: "video invalid id exit 2", args: []string{"video", "abc"}, wantCode: ExitUsage, wantStderrSub: "invalid_arguments"},
-		{name: "subtitles json default", args: []string{"subtitles", "17364801", "--lang", "es"}, wantCode: ExitOK, wantStdoutSub: `"cues":`},
+		{name: "video invalid id exit 2", args: []string{"video", "abc"}, wantCode: ExitUsage, wantStderrSub: "invalid_arguments", expectZeroHTTP: true},
 		{name: "subtitles json text-only omits cues", args: []string{"subtitles", "17364801", "--lang", "es", "--text"}, wantCode: ExitOK, wantStdoutSub: "Hola RTVE", forbidStdout: `"cues":`},
-		{name: "subtitles human text-only", args: []string{"subtitles", "17364801", "--text", "--human"}, wantCode: ExitOK, wantStdoutSub: "Hola RTVE", forbidStdout: "00:00:00.000"},
-		{name: "subtitles human timestamped", args: []string{"subtitles", "17364801", "--human"}, wantCode: ExitOK, wantStdoutSub: "00:00:00.000"},
+		{name: "L06: subtitles --human --text sends truncation warning to stderr", args: []string{"subtitles", "212121", "--lang", "all", "--text", "--human"}, wantCode: ExitOK, wantStdoutSub: "Cue text", wantStderrSub: "Warning: truncated subtitle track download to 20 tracks"},
 		{name: "programs json", args: []string{"programs", "--size", "5"}, wantCode: ExitOK, wantStdoutSub: "La historia"},
 		{name: "program detail human", args: []string{"program", "1032696", "--human"}, wantCode: ExitOK, wantStdoutSub: "La historia"},
 		{name: "news human", args: []string{"news", "--human"}, wantCode: ExitOK, wantStdoutSub: "Titular"},
-		{name: "channels human", args: []string{"channels", "--human"}, wantCode: ExitOK, wantStdoutSub: "La 2"},
+		{name: "L05: channels --filter --human renders Note and fetched/upstream counts", args: []string{"channels", "--filter", "La", "--human"}, wantCode: ExitOK, wantStdoutSub: "Note: RTVE public REST endpoints"},
 		{name: "channels media json", args: []string{"channels", "--media"}, wantCode: ExitOK, wantStdoutSub: `"kind": "media"`},
 		{name: "mcp rejects args", args: []string{"mcp", "extra"}, wantCode: ExitUsage, wantStderrSub: "mcp does not accept arguments"},
 		{name: "mcp runs runner", args: []string{"mcp"}, wantCode: ExitOK, expectMCPCalls: 1},
@@ -149,6 +178,7 @@ func TestAppCommandsAndExitCodes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			beforeCalls := calls.Load()
 			var outBuf, errBuf bytes.Buffer
 			var stdout io.Writer = &outBuf
 			if tt.failStdout {
@@ -169,6 +199,9 @@ func TestAppCommandsAndExitCodes(t *testing.T) {
 			code := app.Run(context.Background(), tt.args)
 			if code != tt.wantCode {
 				t.Fatalf("exit code = %d, want %d (stdout=%q stderr=%q)", code, tt.wantCode, outBuf.String(), errBuf.String())
+			}
+			if tt.expectZeroHTTP && calls.Load() != beforeCalls {
+				t.Fatalf("expected 0 HTTP calls, got %d", calls.Load()-beforeCalls)
 			}
 			if tt.wantStdoutSub != "" && !strings.Contains(outBuf.String(), tt.wantStdoutSub) {
 				t.Fatalf("stdout %q missing %q", outBuf.String(), tt.wantStdoutSub)

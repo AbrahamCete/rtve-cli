@@ -3,6 +3,7 @@ package rtve
 import (
 	"fmt"
 	"html"
+	"math"
 	"net/url"
 	"path"
 	"strconv"
@@ -10,10 +11,11 @@ import (
 	"unicode/utf8"
 )
 
-// ValidateSubtitleURL enforces strict SSRF protection on upstream subtitle track URLs.
-// The target URL must match the exact 3-tuple origin (scheme, hostname, canonical port)
-// of baseRaw (or be a root-relative path under /resources/vtt/), contain no credentials,
-// queries, fragments, or traversal segments, and resolve under /resources/vtt/*.vtt.
+// ValidateSubtitleURL enforces strict SSRF and path-integrity protection on upstream subtitle URLs.
+// The target URL must match the exact 3-tuple origin (scheme, hostname, canonical port) of baseRaw
+// (or be a root-relative path under /resources/vtt/), contain no credentials, queries, fragments,
+// forbidden percent-escapes (%2f, %5c, %2e, %00, control bytes), backslashes, trailing slashes,
+// or dot segments, and its exact sent path must equal its canonical cleaned /resources/vtt/*.vtt path.
 func ValidateSubtitleURL(baseRaw, src string) (string, error) {
 	baseU, err := url.Parse(strings.TrimSpace(baseRaw))
 	if err != nil || baseU.Scheme == "" || baseU.Host == "" {
@@ -23,8 +25,16 @@ func ValidateSubtitleURL(baseRaw, src string) (string, error) {
 	if trimmed == "" {
 		return "", &UpstreamError{Message: "subtitle track URL is empty"}
 	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "", &UpstreamError{Message: "subtitle track URL contains control characters"}
+		}
+	}
 	if strings.Contains(trimmed, "#") {
 		return "", &UpstreamError{Message: "subtitle track URL must not contain a fragment"}
+	}
+	if strings.Contains(trimmed, "?") {
+		return "", &UpstreamError{Message: "subtitle track URL must not contain query parameters"}
 	}
 	if strings.Contains(trimmed, "\\") {
 		return "", &UpstreamError{Message: "subtitle track URL contains disallowed backslash"}
@@ -33,9 +43,30 @@ func ValidateSubtitleURL(baseRaw, src string) (string, error) {
 		return "", &UpstreamError{Message: "subtitle track URL must not be protocol-relative"}
 	}
 
+	var rawPath string
+	var resolvedScheme, resolvedHost string
+
+	if strings.HasPrefix(trimmed, "/") {
+		// Root-relative path: inspect the raw input directly BEFORE url.Parse/resolution.
+		rawPath = trimmed
+		resolvedScheme = strings.ToLower(baseU.Scheme)
+		resolvedHost = canonicalAuthority(baseU)
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return "", &UpstreamError{Message: "relative subtitle track URL is malformed"}
+		}
+		if err := validateRawVTTPath(rawPath, u.Path); err != nil {
+			return "", err
+		}
+		return resolvedScheme + "://" + resolvedHost + rawPath, nil
+	}
+
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return "", &UpstreamError{Message: "subtitle track URL is malformed"}
+	}
+	if !u.IsAbs() {
+		return "", &UpstreamError{Message: "relative subtitle track URL must start with /resources/vtt/"}
 	}
 	if u.User != nil {
 		return "", &UpstreamError{Message: "subtitle track URL must not contain credentials"}
@@ -46,41 +77,104 @@ func ValidateSubtitleURL(baseRaw, src string) (string, error) {
 	if u.Fragment != "" {
 		return "", &UpstreamError{Message: "subtitle track URL must not contain a fragment"}
 	}
-
-	var resolved *url.URL
-	if !u.IsAbs() {
-		if !strings.HasPrefix(trimmed, "/") || u.Host != "" {
-			return "", &UpstreamError{Message: "relative subtitle track URL must start with /resources/vtt/"}
-		}
-		resolved = &url.URL{
-			Scheme: baseU.Scheme,
-			Host:   baseU.Host,
-			Path:   u.Path,
-		}
-	} else {
-		if !equalFoldASCII(u.Scheme, "http") && !equalFoldASCII(u.Scheme, "https") {
-			return "", &UpstreamError{Message: "subtitle track URL must use http or https"}
-		}
-		if !equalFoldASCII(baseU.Scheme, u.Scheme) ||
-			!equalFoldASCII(baseU.Hostname(), u.Hostname()) ||
-			canonicalPort(baseU) != canonicalPort(u) {
-			return "", &UpstreamError{Message: "subtitle track URL origin does not match allowed RTVE origin (blocked)"}
-		}
-		resolved = u
+	if !equalFoldASCII(u.Scheme, "http") && !equalFoldASCII(u.Scheme, "https") {
+		return "", &UpstreamError{Message: "subtitle track URL must use http or https"}
+	}
+	if !equalFoldASCII(baseU.Scheme, u.Scheme) ||
+		!equalFoldASCII(baseU.Hostname(), u.Hostname()) ||
+		canonicalPort(baseU) != canonicalPort(u) {
+		return "", &UpstreamError{Message: "subtitle track URL origin does not match allowed RTVE origin (blocked)"}
 	}
 
-	rawPath := resolved.EscapedPath()
-	if strings.Contains(resolved.Path, "..") || strings.Contains(strings.ToLower(rawPath), "%2e") || strings.Contains(strings.ToLower(rawPath), "%2f") {
-		return "", &UpstreamError{Message: "subtitle track URL path traversal blocked"}
+	// Extract raw path slice directly from the original URL after authority to catch any raw escapes.
+	schemeSep := strings.Index(trimmed, "://")
+	if schemeSep < 0 {
+		return "", &UpstreamError{Message: "subtitle track URL is malformed"}
 	}
-	cleaned := path.Clean(resolved.Path)
-	if !strings.HasPrefix(cleaned, "/resources/vtt/") || !strings.HasSuffix(strings.ToLower(cleaned), ".vtt") {
+	afterAuthority := trimmed[schemeSep+3:]
+	slashIdx := strings.IndexByte(afterAuthority, '/')
+	if slashIdx < 0 {
 		return "", &UpstreamError{Message: "subtitle track URL path must be under /resources/vtt/*.vtt (blocked)"}
 	}
-	return resolved.String(), nil
+	rawPath = afterAuthority[slashIdx:]
+	if err := validateRawVTTPath(rawPath, u.Path); err != nil {
+		return "", err
+	}
+
+	// Canonicalize scheme and host (lowercasing localhost/host variants for H02) while preserving exact validated path.
+	resolvedScheme = strings.ToLower(u.Scheme)
+	resolvedHost = canonicalAuthority(u)
+	return resolvedScheme + "://" + resolvedHost + rawPath, nil
 }
 
-// ParseWebVTT parses a WebVTT subtitle file into structured cues and a clean plain-text transcript.
+func canonicalAuthority(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if p := u.Port(); p != "" {
+		return host + ":" + p
+	}
+	return host
+}
+
+func validateRawVTTPath(rawPath, decodedPath string) error {
+	if rawPath == "" || rawPath[0] != '/' {
+		return &UpstreamError{Message: "subtitle track URL path must be under /resources/vtt/*.vtt (blocked)"}
+	}
+	if strings.HasSuffix(rawPath, "/") || strings.Contains(rawPath, "//") {
+		return &UpstreamError{Message: "subtitle track URL path must be canonical under /resources/vtt/*.vtt (blocked)"}
+	}
+	// Inspect every percent-escape in the raw path BEFORE decoding.
+	for i := 0; i < len(rawPath); i++ {
+		if rawPath[i] == '%' {
+			if i+2 >= len(rawPath) {
+				return &UpstreamError{Message: "subtitle track URL contains truncated percent-escape"}
+			}
+			val, err := strconv.ParseUint(rawPath[i+1:i+3], 16, 8)
+			if err != nil {
+				return &UpstreamError{Message: "subtitle track URL contains invalid percent-escape"}
+			}
+			b := byte(val)
+			if b == '/' || b == '\\' || b == '.' || b < 0x20 || b == 0x7f {
+				return &UpstreamError{Message: "subtitle track URL contains forbidden percent-encoded path byte (blocked)"}
+			}
+			i += 2
+		}
+	}
+	// Check decoded path for control chars, backslashes, or non-canonical dot/slash segments.
+	for i := 0; i < len(decodedPath); i++ {
+		c := decodedPath[i]
+		if c == '\\' || c < 0x20 || c == 0x7f {
+			return &UpstreamError{Message: "subtitle track URL decoded path contains forbidden byte (blocked)"}
+		}
+	}
+	if strings.HasSuffix(decodedPath, "/") || strings.Contains(decodedPath, "//") {
+		return &UpstreamError{Message: "subtitle track URL path must be canonical (blocked)"}
+	}
+	for _, seg := range strings.Split(decodedPath, "/") {
+		if seg == "." || seg == ".." {
+			return &UpstreamError{Message: "subtitle track URL path traversal blocked"}
+		}
+	}
+	cleaned := path.Clean(decodedPath)
+	if cleaned != decodedPath {
+		return &UpstreamError{Message: "subtitle track URL path is not canonical (blocked)"}
+	}
+	if !strings.HasPrefix(cleaned, "/resources/vtt/") || !strings.HasSuffix(strings.ToLower(cleaned), ".vtt") {
+		return &UpstreamError{Message: "subtitle track URL path must be under /resources/vtt/*.vtt (blocked)"}
+	}
+	base := path.Base(cleaned)
+	if len(base) <= len(".vtt") {
+		return &UpstreamError{Message: "subtitle track URL filename is empty"}
+	}
+	return nil
+}
+
+// ParseWebVTT strictly parses a WebVTT subtitle file into structured cues and a clean plain-text transcript.
+// Enforces ordered endpoints (end > start), exact ASCII timestamp widths, overflow-safe millisecond
+// arithmetic, explicit error reporting on malformed timing blocks or embedded timing lines,
+// exact STYLE/REGION header discrimination, and a per-track cue count cap.
 func ParseWebVTT(data []byte) ([]SubtitleCue, string, error) {
 	if !utf8.Valid(data) {
 		return nil, "", &UpstreamError{Message: "WebVTT document contained invalid UTF-8"}
@@ -92,12 +186,15 @@ func ParseWebVTT(data []byte) ([]SubtitleCue, string, error) {
 
 	lines := strings.Split(content, "\n")
 	if len(lines) == 0 || !isValidWebVTTSignature(lines[0]) {
-		return nil, "", &UpstreamError{Message: "invalid WebVTT document: missing WEBVTT signature"}
+		return nil, "", &UpstreamError{Message: "invalid WebVTT document: missing or malformed WEBVTT signature"}
 	}
 
-	// Skip header block (optional metadata lines until first blank line).
+	// Skip header metadata lines until first blank line; header lines must not contain "-->".
 	i := 1
 	for i < len(lines) && strings.TrimSpace(lines[i]) != "" {
+		if strings.Contains(lines[i], "-->") {
+			return nil, "", &UpstreamError{Message: "invalid WebVTT header: unexpected cue timing before blank line"}
+		}
 		i++
 	}
 
@@ -105,7 +202,6 @@ func ParseWebVTT(data []byte) ([]SubtitleCue, string, error) {
 	transcriptLines := make([]string, 0)
 
 	for i < len(lines) {
-		// Skip blank lines between blocks.
 		for i < len(lines) && strings.TrimSpace(lines[i]) == "" {
 			i++
 		}
@@ -113,7 +209,6 @@ func ParseWebVTT(data []byte) ([]SubtitleCue, string, error) {
 			break
 		}
 
-		// Collect non-empty lines belonging to one block.
 		blockStart := i
 		for i < len(lines) && strings.TrimSpace(lines[i]) != "" {
 			i++
@@ -124,7 +219,11 @@ func ParseWebVTT(data []byte) ([]SubtitleCue, string, error) {
 		}
 
 		firstTrim := strings.TrimSpace(block[0])
-		if isIgnoredVTTBlock(firstTrim) {
+		if isVTTCommentBlock(firstTrim) {
+			continue
+		}
+		// Distinguish exact STYLE/REGION metadata headers from cue identifiers like "STYLE scene" or "REGION 1".
+		if isVTTMetadataBlock(block) {
 			continue
 		}
 
@@ -135,17 +234,20 @@ func ParseWebVTT(data []byte) ([]SubtitleCue, string, error) {
 			timingIdx = 1
 		}
 		if timingIdx < 0 {
-			continue
+			return nil, "", &UpstreamError{Message: "invalid WebVTT cue block: missing timing line"}
 		}
 
 		startStr, endStr, startMS, endMS, ok := parseVTTTimingLine(block[timingIdx])
 		if !ok {
-			continue
+			return nil, "", &UpstreamError{Message: "invalid WebVTT cue timing"}
 		}
 
 		payloadLines := block[timingIdx+1:]
 		cleanedParts := make([]string, 0, len(payloadLines))
 		for _, pl := range payloadLines {
+			if strings.Contains(pl, "-->") {
+				return nil, "", &UpstreamError{Message: "invalid WebVTT cue: unexpected timing separator inside cue payload"}
+			}
 			cleaned := cleanVTTCueLine(pl)
 			if cleaned != "" {
 				cleanedParts = append(cleanedParts, cleaned)
@@ -154,6 +256,10 @@ func ParseWebVTT(data []byte) ([]SubtitleCue, string, error) {
 		cueText := strings.Join(cleanedParts, " ")
 		if cueText == "" {
 			continue
+		}
+
+		if len(cues) >= maxCuesPerTrack {
+			return nil, "", &UpstreamError{Message: fmt.Sprintf("WebVTT track exceeded maximum cue limit (%d)", maxCuesPerTrack)}
 		}
 
 		cues = append(cues, SubtitleCue{
@@ -171,6 +277,9 @@ func ParseWebVTT(data []byte) ([]SubtitleCue, string, error) {
 }
 
 func isValidWebVTTSignature(line string) bool {
+	if strings.Contains(line, "-->") {
+		return false
+	}
 	if !strings.HasPrefix(line, "WEBVTT") {
 		return false
 	}
@@ -181,71 +290,104 @@ func isValidWebVTTSignature(line string) bool {
 	return next == ' ' || next == '\t'
 }
 
-func isIgnoredVTTBlock(firstLine string) bool {
-	if firstLine == "NOTE" || strings.HasPrefix(firstLine, "NOTE ") || strings.HasPrefix(firstLine, "NOTE\t") {
-		return true
+func isVTTCommentBlock(firstLine string) bool {
+	return firstLine == "NOTE" || strings.HasPrefix(firstLine, "NOTE ") || strings.HasPrefix(firstLine, "NOTE\t")
+}
+
+// isVTTMetadataBlock recognizes exact WebVTT STYLE and REGION blocks per W3C WebVTT §6.1,
+// without misclassifying cue identifiers like "STYLE scene" or "REGION 1" above a timing line.
+func isVTTMetadataBlock(block []string) bool {
+	first := strings.TrimRight(block[0], " \t")
+	if first != "STYLE" && first != "REGION" {
+		return false
 	}
-	if firstLine == "STYLE" || strings.HasPrefix(firstLine, "STYLE ") || strings.HasPrefix(firstLine, "STYLE\t") {
-		return true
+	if len(block) > 1 && strings.Contains(block[1], "-->") {
+		return false
 	}
-	if firstLine == "REGION" || strings.HasPrefix(firstLine, "REGION ") || strings.HasPrefix(firstLine, "REGION\t") {
-		return true
+	for _, ln := range block[1:] {
+		if strings.Contains(ln, "-->") {
+			return false
+		}
 	}
-	return false
+	return true
 }
 
 func parseVTTTimingLine(line string) (string, string, int64, int64, bool) {
-	parts := strings.SplitN(line, "-->", 2)
+	parts := strings.Split(line, "-->")
 	if len(parts) != 2 {
 		return "", "", 0, 0, false
 	}
-	startTok := strings.TrimSpace(parts[0])
+	startFields := strings.Fields(parts[0])
+	if len(startFields) != 1 {
+		return "", "", 0, 0, false
+	}
 	endFields := strings.Fields(parts[1])
 	if len(endFields) == 0 {
 		return "", "", 0, 0, false
 	}
-	endTok := endFields[0]
 
-	startMS, startNorm, ok1 := parseVTTTimestamp(startTok)
-	endMS, endNorm, ok2 := parseVTTTimestamp(endTok)
+	startMS, startNorm, ok1 := parseVTTTimestamp(startFields[0])
+	endMS, endNorm, ok2 := parseVTTTimestamp(endFields[0])
 	if !ok1 || !ok2 {
+		return "", "", 0, 0, false
+	}
+	if endMS <= startMS {
 		return "", "", 0, 0, false
 	}
 	return startNorm, endNorm, startMS, endMS, true
 }
 
+func isAllASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseVTTTimestamp(tok string) (int64, string, bool) {
-	tok = strings.ReplaceAll(tok, ",", ".")
 	dotParts := strings.Split(tok, ".")
-	if len(dotParts) != 2 || len(dotParts[1]) != 3 {
+	if len(dotParts) != 2 || len(dotParts[1]) != 3 || !isAllASCIIDigits(dotParts[1]) {
 		return 0, "", false
 	}
-	ms, err := strconv.Atoi(dotParts[1])
+	ms, err := strconv.ParseInt(dotParts[1], 10, 64)
 	if err != nil || ms < 0 || ms > 999 {
 		return 0, "", false
 	}
+
 	hms := strings.Split(dotParts[0], ":")
-	var h, m, s int
+	var h, m, s int64
 	switch len(hms) {
 	case 2:
-		m, err = strconv.Atoi(hms[0])
+		if len(hms[0]) != 2 || len(hms[1]) != 2 || !isAllASCIIDigits(hms[0]) || !isAllASCIIDigits(hms[1]) {
+			return 0, "", false
+		}
+		m, err = strconv.ParseInt(hms[0], 10, 64)
 		if err != nil {
 			return 0, "", false
 		}
-		s, err = strconv.Atoi(hms[1])
+		s, err = strconv.ParseInt(hms[1], 10, 64)
 		if err != nil {
 			return 0, "", false
 		}
 	case 3:
-		h, err = strconv.Atoi(hms[0])
+		if len(hms[0]) < 2 || len(hms[1]) != 2 || len(hms[2]) != 2 ||
+			!isAllASCIIDigits(hms[0]) || !isAllASCIIDigits(hms[1]) || !isAllASCIIDigits(hms[2]) {
+			return 0, "", false
+		}
+		h, err = strconv.ParseInt(hms[0], 10, 64)
 		if err != nil {
 			return 0, "", false
 		}
-		m, err = strconv.Atoi(hms[1])
+		m, err = strconv.ParseInt(hms[1], 10, 64)
 		if err != nil {
 			return 0, "", false
 		}
-		s, err = strconv.Atoi(hms[2])
+		s, err = strconv.ParseInt(hms[2], 10, 64)
 		if err != nil {
 			return 0, "", false
 		}
@@ -255,7 +397,12 @@ func parseVTTTimestamp(tok string) (int64, string, bool) {
 	if h < 0 || m < 0 || m > 59 || s < 0 || s > 59 {
 		return 0, "", false
 	}
-	totalMS := ((int64(h)*60+int64(m))*60+int64(s))*1000 + int64(ms)
+	// Overflow-checked millisecond conversion: max hours fitting safely in int64 milliseconds.
+	const maxSafeHours = (math.MaxInt64 - 3600000) / 3600000
+	if h > maxSafeHours {
+		return 0, "", false
+	}
+	totalMS := ((h*60+m)*60+s)*1000 + ms
 	norm := fmt.Sprintf("%02d:%02d:%02d.%03d", h, m, s, ms)
 	return totalMS, norm, true
 }

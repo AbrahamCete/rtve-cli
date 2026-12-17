@@ -47,11 +47,15 @@ func resolveVersion() string {
 }
 
 func main() {
+	// M15: Ignore SIGPIPE on Unix so closed stdout pipes return EPIPE and exit 1 cleanly.
+	ignoreSIGPIPE()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var opts []rtve.ClientOption
-	if envURL := strings.TrimSpace(os.Getenv("RTVE_BASE_URL")); envURL != "" {
+	// H02: Use LookupEnv so an explicitly blank/whitespace RTVE_BASE_URL fails closed (exit 2).
+	if envURL, present := os.LookupEnv("RTVE_BASE_URL"); present {
 		validated, err := rtve.ValidateLoopbackBaseURL(envURL)
 		if err != nil {
 			os.Exit(cli.WriteError(os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))

@@ -27,6 +27,9 @@ const (
 	eofDrainTimeout             = 5 * time.Second
 	defaultWriteShutdownTimeout = 150 * time.Millisecond
 	writerQueueCapacity         = maxInflightToolCalls + 16
+	maxQueuedOutputBytes        = 32 << 20 // 32 MiB queued stdout byte budget (M14)
+	maxToolResponseBytes        = 16 << 20 // 16 MiB max encoded tool response (M14)
+	compactJSONThreshold        = 512 << 10
 	maxJSONValidationDepth      = 64
 )
 
@@ -87,6 +90,7 @@ type serveOptions struct {
 	toolTimeout          time.Duration
 	eofDrainTimeout      time.Duration
 	writeShutdownTimeout time.Duration
+	maxQueuedBytes       int
 }
 
 func defaultServeOptions() serveOptions {
@@ -94,6 +98,131 @@ func defaultServeOptions() serveOptions {
 		toolTimeout:          defaultToolTimeout,
 		eofDrainTimeout:      eofDrainTimeout,
 		writeShutdownTimeout: defaultWriteShutdownTimeout,
+		maxQueuedBytes:       maxQueuedOutputBytes,
+	}
+}
+
+// outboundQueue bounds outbound JSON-RPC frames by both message count and aggregate bytes (M14),
+// and supports cancellation-aware enqueueing so canceled tool calls never commit into a full queue (L11)
+// and stdin EOF / SIGTERM deadlines interrupt blocked enqueues cleanly (M11).
+type outboundQueue struct {
+	mu          sync.Mutex
+	maxItems    int
+	maxBytes    int
+	items       [][]byte
+	queuedBytes int
+	closed      bool
+	hasItem     chan struct{}
+	hasSpace    chan struct{}
+}
+
+func newOutboundQueue(maxItems, maxBytes int) *outboundQueue {
+	if maxBytes <= 0 {
+		maxBytes = maxQueuedOutputBytes
+	}
+	return &outboundQueue{
+		maxItems: maxItems,
+		maxBytes: maxBytes,
+		hasItem:  make(chan struct{}, 1),
+		hasSpace: make(chan struct{}, 1),
+	}
+}
+
+func signalNonBlocking(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (q *outboundQueue) close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		signalNonBlocking(q.hasItem)
+		signalNonBlocking(q.hasSpace)
+	}
+	q.mu.Unlock()
+}
+
+// enqueue blocks until there is capacity (count & bytes) or one of the cancellation channels fires.
+// When canceledCheck returns true at the commit point, enqueue aborts without queuing the frame (L11).
+func (q *outboundQueue) enqueue(payload []byte, writerDone <-chan struct{}, abortChs ...<-chan struct{}) (bool, error) {
+	return q.enqueueChecked(payload, nil, writerDone, abortChs...)
+}
+
+func (q *outboundQueue) enqueueChecked(payload []byte, canceledCheck func() bool, writerDone <-chan struct{}, abortChs ...<-chan struct{}) (bool, error) {
+	for {
+		q.mu.Lock()
+		if canceledCheck != nil && canceledCheck() {
+			q.mu.Unlock()
+			return false, nil
+		}
+		if q.closed {
+			q.mu.Unlock()
+			return false, io.ErrClosedPipe
+		}
+		fitsCount := len(q.items) < q.maxItems
+		fitsBytes := len(q.items) == 0 || q.queuedBytes+len(payload) <= q.maxBytes
+		if fitsCount && fitsBytes {
+			q.items = append(q.items, payload)
+			q.queuedBytes += len(payload)
+			signalNonBlocking(q.hasItem)
+			q.mu.Unlock()
+			return true, nil
+		}
+		spaceCh := q.hasSpace
+		q.mu.Unlock()
+
+		var a0, a1, a2 <-chan struct{}
+		if len(abortChs) > 0 {
+			a0 = abortChs[0]
+		}
+		if len(abortChs) > 1 {
+			a1 = abortChs[1]
+		}
+		if len(abortChs) > 2 {
+			a2 = abortChs[2]
+		}
+
+		select {
+		case <-spaceCh:
+		case <-writerDone:
+			return false, io.ErrClosedPipe
+		case <-a0:
+			return false, nil
+		case <-a1:
+			return false, nil
+		case <-a2:
+			return false, nil
+		}
+	}
+}
+
+func (q *outboundQueue) dequeue(stopCh <-chan struct{}) ([]byte, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			p := q.items[0]
+			q.items[0] = nil
+			q.items = q.items[1:]
+			q.queuedBytes -= len(p)
+			signalNonBlocking(q.hasSpace)
+			q.mu.Unlock()
+			return p, true
+		}
+		if q.closed {
+			q.mu.Unlock()
+			return nil, false
+		}
+		itemCh := q.hasItem
+		q.mu.Unlock()
+
+		select {
+		case <-itemCh:
+		case <-stopCh:
+			return nil, false
+		}
 	}
 }
 
@@ -118,6 +247,9 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 	if opts.writeShutdownTimeout <= 0 {
 		opts.writeShutdownTimeout = defaultWriteShutdownTimeout
 	}
+	if opts.maxQueuedBytes <= 0 {
+		opts.maxQueuedBytes = maxQueuedOutputBytes
+	}
 
 	sessionCtx, sessionCancel := context.WithCancel(ctx)
 	defer sessionCancel()
@@ -137,11 +269,15 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 		return fatalWriteErr
 	}
 
-	outCh := make(chan []byte, writerQueueCapacity)
+	queue := newOutboundQueue(writerQueueCapacity, opts.maxQueuedBytes)
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		for payload := range outCh {
+		for {
+			payload, ok := queue.dequeue(sessionCtx.Done())
+			if !ok {
+				return
+			}
 			if _, err := stdout.Write(payload); err != nil {
 				setWriteErr(err)
 				sessionCancel()
@@ -150,32 +286,82 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 		}
 	}()
 
-	send := func(resp rpcResponse) error {
-		if err := getWriteErr(); err != nil {
-			return err
+	// M11: Watch stdin EOF independently so a blocked synchronous send cannot defeat the EOF drain deadline.
+	stdinEOF := make(chan struct{})
+	eofDeadlineMu := sync.Mutex{}
+	var eofDeadline time.Time
+	eofExpired := make(chan struct{})
+
+	events := make(chan readEvent, 1)
+	go func() {
+		readFrames(sessionCtx, stdin, events)
+		eofDeadlineMu.Lock()
+		eofDeadline = time.Now().Add(opts.eofDrainTimeout)
+		eofDeadlineMu.Unlock()
+		close(stdinEOF)
+		timer := time.NewTimer(opts.eofDrainTimeout)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			close(eofExpired)
+			sessionCancel()
+		case <-writerDone:
+		case <-sessionCtx.Done():
 		}
+	}()
+
+	encodeResp := func(resp rpcResponse) ([]byte, error) {
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(resp); err != nil {
-			return err
+			return nil, err
 		}
-		payload := buf.Bytes()
-		select {
-		case outCh <- payload:
-			return nil
-		case <-writerDone:
-			if err := getWriteErr(); err != nil {
-				return err
-			}
-			return io.ErrClosedPipe
-		case <-sessionCtx.Done():
-			return getWriteErr()
-		}
+		return buf.Bytes(), nil
 	}
 
-	events := make(chan readEvent, 1)
-	go readFrames(sessionCtx, stdin, events)
+	sendSync := func(resp rpcResponse) error {
+		if err := getWriteErr(); err != nil {
+			return err
+		}
+		payload, err := encodeResp(resp)
+		if err != nil {
+			return err
+		}
+		queued, err := queue.enqueue(payload, writerDone, sessionCtx.Done(), eofExpired)
+		if err != nil {
+			if werr := getWriteErr(); werr != nil {
+				return werr
+			}
+			return err
+		}
+		if !queued {
+			if werr := getWriteErr(); werr != nil {
+				return werr
+			}
+			select {
+			case <-eofExpired:
+				return context.DeadlineExceeded
+			default:
+			}
+		}
+		return nil
+	}
+
+	sendToolResult := func(resp rpcResponse, reqDone <-chan struct{}, clientCanceled *atomic.Bool) {
+		if getWriteErr() != nil {
+			return
+		}
+		payload, err := encodeResp(resp)
+		if err != nil {
+			return
+		}
+		var check func() bool
+		if clientCanceled != nil {
+			check = clientCanceled.Load
+		}
+		_, _ = queue.enqueueChecked(payload, check, writerDone, reqDone, sessionCtx.Done(), eofExpired)
+	}
 
 	var inflightMu sync.Mutex
 	inflight := map[string]inflightEntry{}
@@ -184,47 +370,103 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 	var wg sync.WaitGroup
 	initialized := false
 
-	waitWorkers := func(drain time.Duration) {
+	waitWorkersBounded := func(budget time.Duration) {
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
 			close(done)
 		}()
-		if drain <= 0 {
+		if budget <= 0 {
 			sessionCancel()
-			<-done
+			t := time.NewTimer(opts.writeShutdownTimeout)
+			defer t.Stop()
+			select {
+			case <-done:
+			case <-t.C:
+			}
 			return
 		}
-		timer := time.NewTimer(drain)
+		timer := time.NewTimer(budget)
 		defer timer.Stop()
 		select {
 		case <-done:
 		case <-ctx.Done():
 			sessionCancel()
-			<-done
+			t := time.NewTimer(opts.writeShutdownTimeout)
+			defer t.Stop()
+			select {
+			case <-done:
+			case <-t.C:
+			}
 		case <-timer.C:
 			sessionCancel()
-			<-done
+			t := time.NewTimer(opts.writeShutdownTimeout)
+			defer t.Stop()
+			select {
+			case <-done:
+			case <-t.C:
+			}
 		}
 	}
 
-	shutdown := func(drain time.Duration) error {
-		waitWorkers(drain)
-		close(outCh)
-		if drain > 0 && sessionCtx.Err() == nil {
+	// M11: Single shared EOF drain deadline governs workers, enqueue, and writerDone flush.
+	shutdown := func(useEOFDrain bool) error {
+		if !useEOFDrain {
+			sessionCancel()
+			waitWorkersBounded(0)
+			queue.close()
+			timer := time.NewTimer(opts.writeShutdownTimeout)
+			defer timer.Stop()
+			select {
+			case <-writerDone:
+			case <-timer.C:
+			}
+			return getWriteErr()
+		}
+
+		eofDeadlineMu.Lock()
+		dl := eofDeadline
+		eofDeadlineMu.Unlock()
+		if dl.IsZero() {
+			dl = time.Now().Add(opts.eofDrainTimeout)
+		}
+
+		waitWorkersBounded(time.Until(dl))
+		queue.close()
+
+		remaining := time.Until(dl)
+		if remaining > 0 && sessionCtx.Err() == nil {
+			timer := time.NewTimer(remaining)
+			defer timer.Stop()
 			select {
 			case <-writerDone:
 				return getWriteErr()
 			case <-ctx.Done():
+				sessionCancel()
+			case <-timer.C:
+				sessionCancel()
+				if werr := getWriteErr(); werr != nil {
+					return werr
+				}
+				return context.DeadlineExceeded
 			}
 		}
+
 		timer := time.NewTimer(opts.writeShutdownTimeout)
 		defer timer.Stop()
 		select {
 		case <-writerDone:
 		case <-timer.C:
 		}
-		return getWriteErr()
+		if werr := getWriteErr(); werr != nil {
+			return werr
+		}
+		select {
+		case <-eofExpired:
+			return context.DeadlineExceeded
+		default:
+		}
+		return nil
 	}
 
 	for {
@@ -232,26 +474,26 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 		var ok bool
 		select {
 		case <-sessionCtx.Done():
-			return shutdown(0)
+			return shutdown(false)
 		case ev, ok = <-events:
 			if !ok {
-				return shutdown(opts.eofDrainTimeout)
+				return shutdown(true)
 			}
 		}
 
 		if ev.err != nil {
-			if werr := shutdown(0); werr != nil {
+			if werr := shutdown(false); werr != nil {
 				return werr
 			}
 			return ev.err
 		}
 		if ev.tooLarge {
-			if err := send(rpcResponse{
+			if err := sendSync(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32600, Message: fmt.Sprintf("invalid request: frame exceeds %d-byte limit", maxFrameBytes)},
 			}); err != nil {
-				if werr := shutdown(0); werr != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -264,8 +506,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 			continue
 		}
 		if !utf8.Valid(trimmed) {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: invalid UTF-8"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: invalid UTF-8"}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -273,8 +515,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 			continue
 		}
 		if !json.Valid(trimmed) {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: malformed JSON"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: malformed JSON"}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -282,8 +524,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 			continue
 		}
 		if trimmed[0] != '{' {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: expected JSON object"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: expected JSON object"}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -293,8 +535,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 
 		raw, err := parseObjectNoDuplicateKeys(trimmed)
 		if err != nil {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -304,8 +546,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 
 		var jrpc string
 		if rawJrpc, ok := raw["jsonrpc"]; !ok || json.Unmarshal(rawJrpc, &jrpc) != nil || jrpc != "2.0" {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -314,8 +556,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 		}
 		var method string
 		if rawMethod, ok := raw["method"]; !ok || json.Unmarshal(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: method must be a non-empty string"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: method must be a non-empty string"}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -323,8 +565,31 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 			continue
 		}
 
+		// M08: Run full recursive duplicate-key and nesting-depth checks on ALL non-params
+		// extension fields BEFORE dispatching notifications or requests.
+		extErr := error(nil)
+		for k, v := range raw {
+			if k == "jsonrpc" || k == "method" || k == "id" || k == "params" {
+				continue
+			}
+			if err := validateNoDuplicateKeysRecursive(v, 0); err != nil {
+				extErr = err
+				break
+			}
+		}
+
 		idRaw, hasID := raw["id"]
 		if !hasID {
+			// M08: Silently discard malformed notifications (extension duplicate/depth or params duplicate/depth)
+			// without mutating in-flight state and without sending any response.
+			if extErr != nil {
+				continue
+			}
+			if p, ok := raw["params"]; ok {
+				if err := validateNoDuplicateKeysRecursive(p, 0); err != nil {
+					continue
+				}
+			}
 			if method == "notifications/cancelled" {
 				if p, ok := raw["params"]; ok {
 					if key, ok := parseCancelledNotificationParams(p); ok {
@@ -342,8 +607,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 
 		idKey, validID := canonicalRequestID(idRaw)
 		if !validID {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a string or integer"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a valid string or integer"}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -351,21 +616,9 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 			continue
 		}
 
-		// Recursively validate any non-params extension fields on the envelope so duplicate
-		// keys inside accepted extension objects/arrays cannot bypass no-duplicate-key guarantees.
-		extErr := error(nil)
-		for k, v := range raw {
-			if k == "jsonrpc" || k == "method" || k == "id" || k == "params" {
-				continue
-			}
-			if err := validateNoDuplicateKeysRecursive(v, 0); err != nil {
-				extErr = err
-				break
-			}
-		}
 		if extErr != nil {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -377,8 +630,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 		_, dupInflight := inflight[idKey]
 		inflightMu.Unlock()
 		if dupInflight {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -389,8 +642,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 		params, hasParams := raw["params"]
 		if hasParams {
 			if err := validateNoDuplicateKeysRecursive(params, 0); err != nil {
-				if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}); serr != nil {
-					if werr := shutdown(0); werr != nil {
+				if serr := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}); serr != nil {
+					if werr := shutdown(false); werr != nil {
 						return werr
 					}
 					return serr
@@ -402,8 +655,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 		switch method {
 		case "initialize":
 			if initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server already initialized"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
+				if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server already initialized"}}); err != nil {
+					if werr := shutdown(false); werr != nil {
 						return werr
 					}
 					return err
@@ -414,8 +667,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 			if okInit {
 				initialized = true
 			}
-			if err := send(resp); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(resp); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -424,8 +677,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 		case "ping":
 			if hasParams {
 				if err := validateEmptyObjectParams(params); err != nil {
-					if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid ping params: " + err.Error()}}); serr != nil {
-						if werr := shutdown(0); werr != nil {
+					if serr := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid ping params: " + err.Error()}}); serr != nil {
+						if werr := shutdown(false); werr != nil {
 							return werr
 						}
 						return serr
@@ -433,8 +686,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 					continue
 				}
 			}
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -442,8 +695,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 
 		case "tools/list":
 			if !initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
+				if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
+					if werr := shutdown(false); werr != nil {
 						return werr
 					}
 					return err
@@ -452,8 +705,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 			}
 			if hasParams {
 				if err := validateToolsListParams(params); err != nil {
-					if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/list params: " + err.Error()}}); serr != nil {
-						if werr := shutdown(0); werr != nil {
+					if serr := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/list params: " + err.Error()}}); serr != nil {
+						if werr := shutdown(false); werr != nil {
 							return werr
 						}
 						return serr
@@ -461,8 +714,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 					continue
 				}
 			}
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{"tools": listTools()}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{"tools": listTools()}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -470,8 +723,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 
 		case "tools/call":
 			if !initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
+				if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
+					if werr := shutdown(false); werr != nil {
 						return werr
 					}
 					return err
@@ -479,8 +732,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 				continue
 			}
 			if !hasParams {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: missing params"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
+				if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: missing params"}}); err != nil {
+					if werr := shutdown(false); werr != nil {
 						return werr
 					}
 					return err
@@ -496,8 +749,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 			if _, dup := inflight[idKey]; dup {
 				inflightMu.Unlock()
 				cancel()
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
+				if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
+					if werr := shutdown(false); werr != nil {
 						return werr
 					}
 					return err
@@ -507,8 +760,8 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 			if len(inflight) >= maxInflightToolCalls {
 				inflightMu.Unlock()
 				cancel()
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32000, Message: "server busy: too many concurrent tool calls"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
+				if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32000, Message: "server busy: too many concurrent tool calls"}}); err != nil {
+					if werr := shutdown(false); werr != nil {
 						return werr
 					}
 					return err
@@ -538,12 +791,12 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 					defer func() { <-sem }()
 				case <-reqCtx.Done():
 					if !clientCanceled.Load() && sessionCtx.Err() == nil && errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-						_ = send(toolJSONResponse(idCopy, map[string]any{
+						sendToolResult(toolJSONResponse(idCopy, map[string]any{
 							"error": map[string]any{
 								"code":    "timeout",
 								"message": "tool call timed out waiting for execution slot",
 							},
-						}, true))
+						}, true), nil, clientCanceled)
 					}
 					return
 				}
@@ -553,23 +806,24 @@ func serveStdio(ctx context.Context, client *rtve.Client, version string, stdin 
 					return
 				}
 				if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-					_ = send(toolJSONResponse(idCopy, map[string]any{
+					sendToolResult(toolJSONResponse(idCopy, map[string]any{
 						"error": map[string]any{
 							"code":    "timeout",
 							"message": "tool call timed out",
 						},
-					}, true))
+					}, true), nil, clientCanceled)
 					return
 				}
 				if reqCtx.Err() != nil {
 					return
 				}
-				_ = send(resp)
+				// L11: Normal result enqueue is request-cancellation-aware up to the queue commit point.
+				sendToolResult(resp, reqCtx.Done(), clientCanceled)
 			}()
 
 		default:
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", method)}}); err != nil {
-				if werr := shutdown(0); werr != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", method)}}); err != nil {
+				if werr := shutdown(false); werr != nil {
 					return werr
 				}
 				return err
@@ -659,12 +913,64 @@ func isJSONWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
+// hasUnpairedSurrogateEscape detects lone high (0xD800..0xDBFF) or low (0xDC00..0xDFFF)
+// UTF-16 \uXXXX escapes inside a raw JSON string token BEFORE Go's lossy json.Unmarshal (M09).
+func hasUnpairedSurrogateEscape(raw []byte) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return true
+	}
+	s := raw[1 : len(raw)-1]
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(s) {
+			return true
+		}
+		esc := s[i+1]
+		if esc != 'u' {
+			i++
+			continue
+		}
+		if i+6 > len(s) {
+			return true
+		}
+		u1, err := strconv.ParseUint(string(s[i+2:i+6]), 16, 16)
+		if err != nil {
+			return true
+		}
+		if u1 >= 0xDC00 && u1 <= 0xDFFF {
+			// Unpaired low surrogate.
+			return true
+		}
+		if u1 >= 0xD800 && u1 <= 0xDBFF {
+			// High surrogate MUST be followed immediately by \uXXXX low surrogate.
+			if i+12 > len(s) || s[i+6] != '\\' || s[i+7] != 'u' {
+				return true
+			}
+			u2, err := strconv.ParseUint(string(s[i+8:i+12]), 16, 16)
+			if err != nil || u2 < 0xDC00 || u2 > 0xDFFF {
+				return true
+			}
+			i += 11
+			continue
+		}
+		i += 5
+	}
+	return false
+}
+
+// canonicalRequestID canonicalizes string IDs (rejecting unpaired UTF-16 surrogates, M09)
+// and numeric IDs via bounded exact ParseExactJSONInt64 (accepting 3.0, 100.0, 1e2, -0, L04).
 func canonicalRequestID(raw json.RawMessage) (string, bool) {
 	trimmed := trimJSONWhitespace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return "", false
 	}
 	if trimmed[0] == '"' {
+		if hasUnpairedSurrogateEscape(trimmed) {
+			return "", false
+		}
 		var s string
 		if err := json.Unmarshal(trimmed, &s); err != nil {
 			return "", false
@@ -672,10 +978,7 @@ func canonicalRequestID(raw json.RawMessage) (string, bool) {
 		return "s:" + s, true
 	}
 	if (trimmed[0] >= '0' && trimmed[0] <= '9') || trimmed[0] == '-' {
-		if bytes.ContainsAny(trimmed, ".eE") {
-			return "", false
-		}
-		n, err := strconv.ParseInt(string(trimmed), 10, 64)
+		n, err := rtve.ParseExactJSONInt64(trimmed)
 		if err != nil {
 			return "", false
 		}
@@ -964,18 +1267,28 @@ func listTools() []toolDefinition {
 		OpenWorldHint:   true,
 	}
 
+	filterProp := func(scope string) map[string]any {
+		return map[string]any{
+			"type":        "string",
+			"minLength":   1,
+			"maxLength":   rtve.MaxFilterRunes,
+			"pattern":     `^\S(?:.*\S)?$`,
+			"description": fmt.Sprintf("Optional accent-insensitive client-side filter (1-%d chars, no leading/trailing whitespace, must include at least one letter or digit) applied only to %s.", rtve.MaxFilterRunes, scope),
+		}
+	}
+
 	return []toolDefinition{
 		{
 			Name:        "rtve_list_videos",
-			Description: "List RTVE videos (globally or for one numeric program_id) with offset-based pagination and optional client-side filtering of the fetched page.",
+			Description: "List RTVE videos (globally or for one numeric program_id) using offset-based pagination (offset=(page-1)*size) and optional client-side filtering of the fetched page.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
 					"size":       map[string]any{"type": "integer", "minimum": 1, "maximum": 60, "description": "Videos per page (1-60, default 20)."},
 					"page":       map[string]any{"type": "integer", "minimum": 1, "maximum": 10000, "description": "1-based page number translated to upstream offset=(page-1)*size (default 1)."},
-					"program_id": map[string]any{"type": "string", "pattern": `^[0-9]{1,20}$`, "description": "Optional numeric RTVE program ID to scope videos to one program."},
-					"filter":     map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Optional accent-insensitive client-side filter applied only to the fetched page (RTVE ignores server-side search parameters)."},
+					"program_id": map[string]any{"type": "string", "pattern": `^[0-9]{1,20}$`, "description": "Optional numeric RTVE program ID (digits only, no whitespace) to scope videos to one program."},
+					"filter":     filterProp("the fetched page (RTVE ignores server-side search parameters)"),
 				},
 			},
 			Annotations: ro,
@@ -988,21 +1301,21 @@ func listTools() []toolDefinition {
 				"additionalProperties": false,
 				"required":             []string{"id"},
 				"properties": map[string]any{
-					"id": map[string]any{"type": "string", "pattern": `^[0-9]{1,20}$`, "description": "Numeric RTVE video ID (e.g. 17364801)."},
+					"id": map[string]any{"type": "string", "pattern": `^[0-9]{1,20}$`, "description": "Numeric RTVE video ID (digits only, no whitespace, e.g. 17364801)."},
 				},
 			},
 			Annotations: ro,
 		},
 		{
 			Name:        "rtve_get_subtitles",
-			Description: "Download and parse same-origin WebVTT subtitle tracks for an RTVE video (supports multilingual tracks such as es, en, gl, ca, eu, or 'all'). Returns structured cues and plain transcript text, or not_found if the video has no subtitle tracks.",
+			Description: "Download and parse same-origin WebVTT subtitle tracks for an RTVE video (es, en, gl, ca, eu, es-419, or 'all', up to 20 tracks / 16 MiB total / 50,000 cues per track). Returns structured cues and plain transcript text, or not_found if the video has no subtitle tracks.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"video_id"},
 				"properties": map[string]any{
-					"video_id":  map[string]any{"type": "string", "pattern": `^[0-9]{1,20}$`, "description": "Numeric RTVE video ID."},
-					"lang":      map[string]any{"type": "string", "minLength": 2, "maxLength": 12, "description": "Optional ISO language code (e.g. es, en, gl, ca, eu) or 'all' (defaults to es if present, otherwise first available track)."},
+					"video_id":  map[string]any{"type": "string", "pattern": `^[0-9]{1,20}$`, "description": "Numeric RTVE video ID (digits only, no whitespace)."},
+					"lang":      map[string]any{"type": "string", "minLength": 2, "maxLength": 8, "pattern": `^(all|[a-z]{2,3}(-[a-z0-9]{2,4})?)$`, "description": "Optional lowercase ISO language tag (e.g. es, en, gl, ca, eu, es-419) or 'all' (defaults to es if present, otherwise first available track)."},
 					"text_only": map[string]any{"type": "boolean", "description": "When true, omit the per-cue timestamp array and return plain transcript text and cue counts only."},
 				},
 			},
@@ -1010,41 +1323,41 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "rtve_list_programs",
-			Description: "List RTVE TV and radio programs with channel metadata, offset-based pagination, and optional client-side filtering of the fetched page.",
+			Description: "List RTVE TV and radio programs with channel metadata using page-based pagination (page=N&size=S on programas.json) and optional client-side filtering of the fetched page.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
 					"size":   map[string]any{"type": "integer", "minimum": 1, "maximum": 60, "description": "Programs per page (1-60, default 20)."},
-					"page":   map[string]any{"type": "integer", "minimum": 1, "maximum": 10000, "description": "1-based page number translated to upstream offset=(page-1)*size (default 1)."},
-					"filter": map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Optional accent-insensitive client-side filter applied only to the fetched page."},
+					"page":   map[string]any{"type": "integer", "minimum": 1, "maximum": 10000, "description": "1-based page number sent directly as page=N to programas.json (default 1)."},
+					"filter": filterProp("the fetched page"),
 				},
 			},
 			Annotations: ro,
 		},
 		{
 			Name:        "rtve_list_news",
-			Description: "List RTVE news articles with normalized Europe/Madrid timestamps, plain-text summaries, categories, authors, and optional client-side filtering of the fetched page.",
+			Description: "List RTVE news articles with normalized Europe/Madrid timestamps, plain-text summaries, categories, authors, offset-based pagination, and optional client-side filtering of the fetched page.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
 					"size":   map[string]any{"type": "integer", "minimum": 1, "maximum": 60, "description": "Articles per page (1-60, default 20)."},
 					"page":   map[string]any{"type": "integer", "minimum": 1, "maximum": 10000, "description": "1-based page number translated to upstream offset=(page-1)*size (default 1)."},
-					"filter": map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Optional accent-insensitive client-side filter applied only to the fetched page."},
+					"filter": filterProp("the fetched page"),
 				},
 			},
 			Annotations: ro,
 		},
 		{
 			Name:        "rtve_list_channels",
-			Description: "List RTVE broadcast channels (cadenas.json) or media groups (medios.json when media=true), optionally filtered client-side.",
+			Description: "List RTVE broadcast channels (cadenas.json) or media groups (medios.json when media=true), optionally filtered client-side on the fetched catalog.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
 					"media":  map[string]any{"type": "boolean", "description": "When true, list RTVE media groups (medios.json) instead of broadcast channels (cadenas.json)."},
-					"filter": map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Optional accent-insensitive client-side filter."},
+					"filter": filterProp("the fetched catalog"),
 				},
 			},
 			Annotations: ro,
@@ -1107,7 +1420,7 @@ func decodeIntegral(raw json.RawMessage, name string, minVal, maxVal int) (int, 
 	return int(n), nil
 }
 
-func decodeRequiredNonBlank(fields map[string]json.RawMessage, name string) (string, error) {
+func decodeRequiredRawString(fields map[string]json.RawMessage, name string) (string, error) {
 	raw, ok := fields[name]
 	if !ok {
 		return "", fmt.Errorf("%s is required", name)
@@ -1116,8 +1429,8 @@ func decodeRequiredNonBlank(fields map[string]json.RawMessage, name string) (str
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(s) == "" {
-		return "", fmt.Errorf("%s must not be blank", name)
+	if s == "" {
+		return "", fmt.Errorf("%s must not be empty", name)
 	}
 	return s, nil
 }
@@ -1127,15 +1440,30 @@ func invalidParamsError(id json.RawMessage, msg string) rpcResponse {
 }
 
 func toolJSONResponse(id json.RawMessage, payload any, isError bool) rpcResponse {
-	b, err := json.MarshalIndent(payload, "", "  ")
+	compact, err := json.Marshal(payload)
 	if err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "failed to encode tool response"}}
+	}
+	if len(compact) > maxToolResponseBytes {
+		return toolJSONResponse(id, map[string]any{
+			"error": map[string]any{
+				"code":    "response_too_large",
+				"message": fmt.Sprintf("tool response exceeded %d-byte safety limit", maxToolResponseBytes),
+			},
+		}, true)
+	}
+	out := compact
+	if len(compact) <= compactJSONThreshold {
+		var pretty bytes.Buffer
+		if err := json.Indent(&pretty, compact, "", "  "); err == nil && pretty.Len() <= maxToolResponseBytes {
+			out = pretty.Bytes()
+		}
 	}
 	return rpcResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result: toolCallResult{
-			Content: []toolContent{{Type: "text", Text: string(b)}},
+			Content: []toolContent{{Type: "text", Text: string(out)}},
 			IsError: isError,
 		},
 	}
@@ -1170,6 +1498,15 @@ func mapDomainError(id json.RawMessage, err error) rpcResponse {
 			},
 		}, true)
 	}
+	// M10: Map HTTP-layer context.DeadlineExceeded to structured timeout tool error even when parent ctx is still live.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return toolJSONResponse(id, map[string]any{
+			"error": map[string]any{
+				"code":    "timeout",
+				"message": "upstream request timed out",
+			},
+		}, true)
+	}
 	return toolJSONResponse(id, map[string]any{
 		"error": map[string]any{
 			"code":    "internal_error",
@@ -1197,12 +1534,16 @@ func decodeListArgs(rawArgs json.RawMessage) (rtve.ListOptions, error) {
 		}
 	}
 	if r, ok := fields["filter"]; ok {
-		opts.Filter, err = decodeString(r, "filter")
+		rawFilter, err := decodeString(r, "filter")
 		if err != nil {
 			return opts, err
 		}
-		if strings.TrimSpace(opts.Filter) == "" {
+		if rawFilter == "" {
 			return opts, errors.New("filter must not be empty")
+		}
+		opts.Filter, err = rtve.ValidateFilter(rawFilter, true)
+		if err != nil {
+			return opts, err
 		}
 	}
 	return rtve.ValidateListOptions(opts)
@@ -1255,21 +1596,26 @@ func handleToolCall(ctx context.Context, client *rtve.Client, id json.RawMessage
 			}
 		}
 		if r, ok := fields["program_id"]; ok {
-			opts.ProgramID, err = decodeString(r, "program_id")
+			rawPID, err := decodeString(r, "program_id")
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
-			if strings.TrimSpace(opts.ProgramID) == "" {
-				return invalidParamsError(id, "program_id must not be empty")
+			opts.ProgramID, err = rtve.ValidateID(rawPID, "program_id")
+			if err != nil {
+				return mapDomainError(id, err)
 			}
 		}
 		if r, ok := fields["filter"]; ok {
-			opts.Filter, err = decodeString(r, "filter")
+			rawFilter, err := decodeString(r, "filter")
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
-			if strings.TrimSpace(opts.Filter) == "" {
+			if rawFilter == "" {
 				return invalidParamsError(id, "filter must not be empty")
+			}
+			opts.Filter, err = rtve.ValidateFilter(rawFilter, true)
+			if err != nil {
+				return mapDomainError(id, err)
 			}
 		}
 		if _, err := rtve.ValidateVideoListOptions(opts); err != nil {
@@ -1286,7 +1632,7 @@ func handleToolCall(ctx context.Context, client *rtve.Client, id json.RawMessage
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		vidID, err := decodeRequiredNonBlank(fields, "id")
+		vidID, err := decodeRequiredRawString(fields, "id")
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
@@ -1304,7 +1650,7 @@ func handleToolCall(ctx context.Context, client *rtve.Client, id json.RawMessage
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		vidID, err := decodeRequiredNonBlank(fields, "video_id")
+		vidID, err := decodeRequiredRawString(fields, "video_id")
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
@@ -1313,14 +1659,12 @@ func handleToolCall(ctx context.Context, client *rtve.Client, id json.RawMessage
 		}
 		opts := rtve.SubtitleOptions{}
 		if r, ok := fields["lang"]; ok {
-			opts.Lang, err = decodeString(r, "lang")
+			rawLang, err := decodeString(r, "lang")
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
-			if strings.TrimSpace(opts.Lang) == "" {
-				return invalidParamsError(id, "lang must not be empty")
-			}
-			if _, err := rtve.ValidateLang(opts.Lang); err != nil {
+			opts.Lang, err = rtve.ValidateLangStrict(rawLang)
+			if err != nil {
 				return mapDomainError(id, err)
 			}
 		}
@@ -1371,12 +1715,16 @@ func handleToolCall(ctx context.Context, client *rtve.Client, id json.RawMessage
 			}
 		}
 		if r, ok := fields["filter"]; ok {
-			opts.Filter, err = decodeString(r, "filter")
+			rawFilter, err := decodeString(r, "filter")
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
-			if strings.TrimSpace(opts.Filter) == "" {
+			if rawFilter == "" {
 				return invalidParamsError(id, "filter must not be empty")
+			}
+			opts.Filter, err = rtve.ValidateFilter(rawFilter, true)
+			if err != nil {
+				return mapDomainError(id, err)
 			}
 		}
 		if _, err := rtve.ValidateChannelListOptions(opts); err != nil {

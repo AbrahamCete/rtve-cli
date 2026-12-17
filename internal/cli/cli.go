@@ -24,6 +24,86 @@ type App struct {
 	RunMCP  func(ctx context.Context, client *rtve.Client, in io.Reader, out io.Writer) error
 }
 
+// strictDecimalFlag enforces strict base-10 positive integer grammar (no 0, 010, 0x10, 1_0, +1)
+// and validates range [min, max] on EVERY occurrence (M07, L03).
+type strictDecimalFlag struct {
+	name string
+	val  int
+	min  int
+	max  int
+}
+
+func (f *strictDecimalFlag) String() string { return strconv.Itoa(f.val) }
+
+func (f *strictDecimalFlag) Set(raw string) error {
+	if raw == "" || raw != strings.TrimSpace(raw) {
+		return fmt.Errorf("--%s must be a base-10 integer between %d and %d", f.name, f.min, f.max)
+	}
+	if len(raw) > 1 && raw[0] == '0' {
+		return fmt.Errorf("--%s must be a base-10 integer without leading zeros (got %q)", f.name, raw)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return fmt.Errorf("--%s must be a base-10 integer between %d and %d (got %q)", f.name, f.min, f.max, raw)
+		}
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < int64(f.min) || n > int64(f.max) {
+		return fmt.Errorf("--%s must be between %d and %d (got %q)", f.name, f.min, f.max, raw)
+	}
+	f.val = int(n)
+	return nil
+}
+
+// validatedStringFlag validates EVERY occurrence of a string flag during parsing (L03),
+// preventing a later valid flag from masking an earlier empty or invalid occurrence.
+type validatedStringFlag struct {
+	name     string
+	val      string
+	validate func(string) (string, error)
+}
+
+func (f *validatedStringFlag) String() string { return f.val }
+
+func (f *validatedStringFlag) Set(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("--%s must not be empty", f.name)
+	}
+	if f.validate != nil {
+		v, err := f.validate(raw)
+		if err != nil {
+			return err
+		}
+		f.val = v
+		return nil
+	}
+	f.val = raw
+	return nil
+}
+
+// positiveDurationFlag validates positive Go durations on EVERY occurrence (L03).
+type positiveDurationFlag struct {
+	name string
+	val  time.Duration
+}
+
+func (f *positiveDurationFlag) String() string { return f.val.String() }
+
+func (f *positiveDurationFlag) Set(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("--%s must not be empty", f.name)
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return fmt.Errorf("invalid --%s %q: %v", f.name, raw, err)
+	}
+	if d <= 0 {
+		return fmt.Errorf("--%s must be greater than 0", f.name)
+	}
+	f.val = d
+	return nil
+}
+
 // Run executes the CLI command and returns a stable exit code (0/1/2/3).
 func (a *App) Run(ctx context.Context, args []string) int {
 	if a.Client == nil {
@@ -140,20 +220,29 @@ func (a *App) runMCP(ctx context.Context, args []string) int {
 func (a *App) runVideos(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("videos")
-	var (
-		size      int
-		page      int
-		programID string
-		filter    string
-		human     bool
-		timeout   time.Duration
-	)
-	fs.IntVar(&size, "size", 20, "items per page (1-60)")
-	fs.IntVar(&page, "page", 1, "1-based page number (translated to offset)")
-	fs.StringVar(&programID, "program", "", "optional numeric RTVE program ID")
-	fs.StringVar(&filter, "filter", "", "optional client-side filter on the fetched page")
+	sizeFlag := &strictDecimalFlag{name: "size", val: 20, min: 1, max: 60}
+	pageFlag := &strictDecimalFlag{name: "page", val: 1, min: 1, max: 10000}
+	programFlag := &validatedStringFlag{
+		name: "program",
+		validate: func(s string) (string, error) {
+			return rtve.ValidateID(s, "program_id")
+		},
+	}
+	filterFlag := &validatedStringFlag{
+		name: "filter",
+		validate: func(s string) (string, error) {
+			return rtve.ValidateFilter(s, false)
+		},
+	}
+	timeoutFlag := &positiveDurationFlag{name: "timeout", val: defaultCommandTimeout}
+	var human bool
+
+	fs.Var(sizeFlag, "size", "items per page (1-60)")
+	fs.Var(pageFlag, "page", "1-based page number (translated to offset)")
+	fs.Var(programFlag, "program", "optional numeric RTVE program ID")
+	fs.Var(filterFlag, "filter", "optional client-side filter on the fetched page")
 	fs.BoolVar(&human, "human", false, "human-readable output")
-	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
+	fs.Var(timeoutFlag, "timeout", "request timeout")
 
 	boolFlags := map[string]bool{"--human": true, "-human": true}
 	valFlags := map[string]bool{
@@ -167,22 +256,21 @@ func (a *App) runVideos(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
-	if timeout <= 0 {
-		return writeError(a.Stderr, human, &rtve.ValidationError{Message: "--timeout must be greater than 0"})
-	}
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &rtve.ValidationError{Message: fmt.Sprintf("unexpected argument %q", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"program": true, "filter": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
-	opts := rtve.VideoListOptions{Size: size, Page: page, ProgramID: programID, Filter: filter}
+	opts := rtve.VideoListOptions{
+		Size:      sizeFlag.val,
+		Page:      pageFlag.val,
+		ProgramID: programFlag.val,
+		Filter:    filterFlag.val,
+	}
 	if _, err := rtve.ValidateVideoListOptions(opts); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeoutFlag.val)
 	defer cancel()
 	res, err := a.Client.ListVideos(reqCtx, opts)
 	if err != nil {
@@ -203,19 +291,14 @@ func (a *App) runVideos(ctx context.Context, args []string) int {
 func (a *App) runVideo(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("video")
-	var (
-		human   bool
-		timeout time.Duration
-	)
+	timeoutFlag := &positiveDurationFlag{name: "timeout", val: defaultCommandTimeout}
+	var human bool
 	fs.BoolVar(&human, "human", false, "human-readable output")
-	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
+	fs.Var(timeoutFlag, "timeout", "request timeout")
 
 	pos, err := parseFlags(fs, args, map[string]bool{"--human": true, "-human": true}, map[string]bool{"--timeout": true, "-timeout": true})
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
-	}
-	if timeout <= 0 {
-		return writeError(a.Stderr, human, &rtve.ValidationError{Message: "--timeout must be greater than 0"})
 	}
 	if len(pos) != 1 {
 		return writeError(a.Stderr, human, &rtve.ValidationError{Message: "video requires exactly one numeric <id> argument"})
@@ -224,7 +307,7 @@ func (a *App) runVideo(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeoutFlag.val)
 	defer cancel()
 	v, err := a.Client.GetVideo(reqCtx, pos[0])
 	if err != nil {
@@ -245,16 +328,19 @@ func (a *App) runVideo(ctx context.Context, args []string) int {
 func (a *App) runSubtitles(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("subtitles")
+	langFlag := &validatedStringFlag{
+		name:     "lang",
+		validate: rtve.ValidateLang,
+	}
+	timeoutFlag := &positiveDurationFlag{name: "timeout", val: defaultCommandTimeout}
 	var (
-		lang     string
 		textOnly bool
 		human    bool
-		timeout  time.Duration
 	)
-	fs.StringVar(&lang, "lang", "", "language code (e.g. es, en, gl, ca, eu) or 'all' (default: es or first available)")
+	fs.Var(langFlag, "lang", "language code (e.g. es, en, gl, ca, eu, es-419) or 'all'")
 	fs.BoolVar(&textOnly, "text", false, "omit per-cue timestamps and emit plain transcript text")
 	fs.BoolVar(&human, "human", false, "human-readable output")
-	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
+	fs.Var(timeoutFlag, "timeout", "request timeout")
 
 	boolFlags := map[string]bool{
 		"--human": true, "-human": true,
@@ -268,29 +354,26 @@ func (a *App) runSubtitles(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
-	if timeout <= 0 {
-		return writeError(a.Stderr, human, &rtve.ValidationError{Message: "--timeout must be greater than 0"})
-	}
 	if len(pos) != 1 {
 		return writeError(a.Stderr, human, &rtve.ValidationError{Message: "subtitles requires exactly one numeric <video-id> argument"})
-	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"lang": true}); err != nil {
-		return writeError(a.Stderr, human, err)
 	}
 	if _, err := rtve.ValidateID(pos[0], "video_id"); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
-	if _, err := rtve.ValidateLang(lang); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeoutFlag.val)
 	defer cancel()
-	res, err := a.Client.GetSubtitles(reqCtx, pos[0], rtve.SubtitleOptions{Lang: lang, TextOnly: textOnly})
+	res, err := a.Client.GetSubtitles(reqCtx, pos[0], rtve.SubtitleOptions{Lang: langFlag.val, TextOnly: textOnly})
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
+		// L06: In --human --text mode, keep transcript stdout clean while emitting truncation warnings on sanitized stderr.
+		if textOnly && len(res.Warnings) > 0 {
+			for _, warn := range res.Warnings {
+				_, _ = fmt.Fprintf(a.Stderr, "Warning: %s\n", sanitizeText(warn))
+			}
+		}
 		if err := renderSubtitlesHuman(a.Stdout, res, textOnly); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
@@ -305,18 +388,22 @@ func (a *App) runSubtitles(ctx context.Context, args []string) int {
 func (a *App) runPrograms(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("programs")
-	var (
-		size    int
-		page    int
-		filter  string
-		human   bool
-		timeout time.Duration
-	)
-	fs.IntVar(&size, "size", 20, "items per page (1-60)")
-	fs.IntVar(&page, "page", 1, "1-based page number (translated to offset)")
-	fs.StringVar(&filter, "filter", "", "optional client-side filter on the fetched page")
+	sizeFlag := &strictDecimalFlag{name: "size", val: 20, min: 1, max: 60}
+	pageFlag := &strictDecimalFlag{name: "page", val: 1, min: 1, max: 10000}
+	filterFlag := &validatedStringFlag{
+		name: "filter",
+		validate: func(s string) (string, error) {
+			return rtve.ValidateFilter(s, false)
+		},
+	}
+	timeoutFlag := &positiveDurationFlag{name: "timeout", val: defaultCommandTimeout}
+	var human bool
+
+	fs.Var(sizeFlag, "size", "items per page (1-60)")
+	fs.Var(pageFlag, "page", "1-based page number (sent as page=N to programas.json)")
+	fs.Var(filterFlag, "filter", "optional client-side filter on the fetched page")
 	fs.BoolVar(&human, "human", false, "human-readable output")
-	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
+	fs.Var(timeoutFlag, "timeout", "request timeout")
 
 	boolFlags := map[string]bool{"--human": true, "-human": true}
 	valFlags := map[string]bool{
@@ -329,22 +416,16 @@ func (a *App) runPrograms(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
-	if timeout <= 0 {
-		return writeError(a.Stderr, human, &rtve.ValidationError{Message: "--timeout must be greater than 0"})
-	}
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &rtve.ValidationError{Message: fmt.Sprintf("unexpected argument %q", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"filter": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
-	opts := rtve.ListOptions{Size: size, Page: page, Filter: filter}
+	opts := rtve.ListOptions{Size: sizeFlag.val, Page: pageFlag.val, Filter: filterFlag.val}
 	if _, err := rtve.ValidateListOptions(opts); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeoutFlag.val)
 	defer cancel()
 	res, err := a.Client.ListPrograms(reqCtx, opts)
 	if err != nil {
@@ -365,19 +446,14 @@ func (a *App) runPrograms(ctx context.Context, args []string) int {
 func (a *App) runProgram(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("program")
-	var (
-		human   bool
-		timeout time.Duration
-	)
+	timeoutFlag := &positiveDurationFlag{name: "timeout", val: defaultCommandTimeout}
+	var human bool
 	fs.BoolVar(&human, "human", false, "human-readable output")
-	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
+	fs.Var(timeoutFlag, "timeout", "request timeout")
 
 	pos, err := parseFlags(fs, args, map[string]bool{"--human": true, "-human": true}, map[string]bool{"--timeout": true, "-timeout": true})
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
-	}
-	if timeout <= 0 {
-		return writeError(a.Stderr, human, &rtve.ValidationError{Message: "--timeout must be greater than 0"})
 	}
 	if len(pos) != 1 {
 		return writeError(a.Stderr, human, &rtve.ValidationError{Message: "program requires exactly one numeric <id> argument"})
@@ -386,7 +462,7 @@ func (a *App) runProgram(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeoutFlag.val)
 	defer cancel()
 	p, err := a.Client.GetProgram(reqCtx, pos[0])
 	if err != nil {
@@ -407,18 +483,22 @@ func (a *App) runProgram(ctx context.Context, args []string) int {
 func (a *App) runNews(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("news")
-	var (
-		size    int
-		page    int
-		filter  string
-		human   bool
-		timeout time.Duration
-	)
-	fs.IntVar(&size, "size", 20, "items per page (1-60)")
-	fs.IntVar(&page, "page", 1, "1-based page number (translated to offset)")
-	fs.StringVar(&filter, "filter", "", "optional client-side filter on the fetched page")
+	sizeFlag := &strictDecimalFlag{name: "size", val: 20, min: 1, max: 60}
+	pageFlag := &strictDecimalFlag{name: "page", val: 1, min: 1, max: 10000}
+	filterFlag := &validatedStringFlag{
+		name: "filter",
+		validate: func(s string) (string, error) {
+			return rtve.ValidateFilter(s, false)
+		},
+	}
+	timeoutFlag := &positiveDurationFlag{name: "timeout", val: defaultCommandTimeout}
+	var human bool
+
+	fs.Var(sizeFlag, "size", "items per page (1-60)")
+	fs.Var(pageFlag, "page", "1-based page number (translated to offset)")
+	fs.Var(filterFlag, "filter", "optional client-side filter on the fetched page")
 	fs.BoolVar(&human, "human", false, "human-readable output")
-	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
+	fs.Var(timeoutFlag, "timeout", "request timeout")
 
 	boolFlags := map[string]bool{"--human": true, "-human": true}
 	valFlags := map[string]bool{
@@ -431,22 +511,16 @@ func (a *App) runNews(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
-	if timeout <= 0 {
-		return writeError(a.Stderr, human, &rtve.ValidationError{Message: "--timeout must be greater than 0"})
-	}
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &rtve.ValidationError{Message: fmt.Sprintf("unexpected argument %q", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"filter": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
-	opts := rtve.ListOptions{Size: size, Page: page, Filter: filter}
+	opts := rtve.ListOptions{Size: sizeFlag.val, Page: pageFlag.val, Filter: filterFlag.val}
 	if _, err := rtve.ValidateListOptions(opts); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeoutFlag.val)
 	defer cancel()
 	res, err := a.Client.ListNews(reqCtx, opts)
 	if err != nil {
@@ -467,16 +541,21 @@ func (a *App) runNews(ctx context.Context, args []string) int {
 func (a *App) runChannels(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("channels")
+	filterFlag := &validatedStringFlag{
+		name: "filter",
+		validate: func(s string) (string, error) {
+			return rtve.ValidateFilter(s, false)
+		},
+	}
+	timeoutFlag := &positiveDurationFlag{name: "timeout", val: defaultCommandTimeout}
 	var (
-		media   bool
-		filter  string
-		human   bool
-		timeout time.Duration
+		media bool
+		human bool
 	)
 	fs.BoolVar(&media, "media", false, "list RTVE media groups (medios.json) instead of channels (cadenas.json)")
-	fs.StringVar(&filter, "filter", "", "optional client-side filter")
+	fs.Var(filterFlag, "filter", "optional client-side filter on the fetched catalog")
 	fs.BoolVar(&human, "human", false, "human-readable output")
-	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
+	fs.Var(timeoutFlag, "timeout", "request timeout")
 
 	boolFlags := map[string]bool{
 		"--human": true, "-human": true,
@@ -490,22 +569,16 @@ func (a *App) runChannels(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
-	if timeout <= 0 {
-		return writeError(a.Stderr, human, &rtve.ValidationError{Message: "--timeout must be greater than 0"})
-	}
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &rtve.ValidationError{Message: fmt.Sprintf("unexpected argument %q", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"filter": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
-	opts := rtve.ChannelListOptions{Media: media, Filter: filter}
+	opts := rtve.ChannelListOptions{Media: media, Filter: filterFlag.val}
 	if _, err := rtve.ValidateChannelListOptions(opts); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeoutFlag.val)
 	defer cancel()
 	res, err := a.Client.ListChannels(reqCtx, opts)
 	if err != nil {
@@ -527,19 +600,6 @@ func newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	return fs
-}
-
-func rejectExplicitEmptyFlags(fs *flag.FlagSet, names map[string]bool) error {
-	var foundErr error
-	fs.Visit(func(f *flag.Flag) {
-		if foundErr != nil {
-			return
-		}
-		if names[f.Name] && strings.TrimSpace(f.Value.String()) == "" {
-			foundErr = &rtve.ValidationError{Message: fmt.Sprintf("--%s must not be empty", f.Name)}
-		}
-	})
-	return foundErr
 }
 
 // EffectiveHumanFlag mirrors Go's flag bool parsing (strconv.ParseBool, respecting "--")
@@ -565,7 +625,8 @@ func EffectiveHumanFlag(args []string) bool {
 }
 
 // parseFlags allows flags and positional arguments in any order, strictly enforces "--",
-// and rejects option-looking tokens after value-taking flags.
+// rejects option-looking tokens after value-taking flags, and delegates per-occurrence
+// validation to typed flag.Value implementations (M07, L03).
 func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]bool) ([]string, error) {
 	var flagArgs []string
 	var posArgs []string
@@ -629,10 +690,10 @@ Commands:
   channels                        List RTVE channels (cadenas) or media groups (--media)
   mcp                             Run read-only JSON-RPC 2.0 MCP server over stdio
   version                         Print CLI version
-  help [command]                  Show general or per-command help
+  help [command]                  Show general or per-command help (plain text)
 
 Common flags:
-  --human                         Terminal-safe human output (default: JSON)
+  --human                         Terminal-safe human output (default: JSON on data & version commands)
   --timeout <duration>            Request timeout (default: 25s)
 
 Exit codes:
@@ -649,31 +710,37 @@ func commandHelpText(cmd string) (string, bool) {
 	switch cmd {
 	case "videos":
 		return "Usage: rtve videos [--size 1..60] [--page 1..10000] [--program <id>] [--filter <text>] [--human] [--timeout 25s]\n" +
-			"List RTVE videos (default size 20, page 1). Pagination translates --page to upstream offset=(page-1)*size.\n" +
-			"Note: --filter filters the fetched page client-side (RTVE ignores server-side q/search parameters).\n", true
+			"List RTVE videos (default size 20, page 1). Pagination sends size & offset=(page-1)*size.\n" +
+			"Note: --filter (max 200 chars) filters the fetched page client-side (RTVE ignores server-side search).\n", true
 	case "video":
 		return "Usage: rtve video <id> [--human] [--timeout 25s]\n" +
 			"Fetch detailed metadata for one RTVE video by numeric ID.\n", true
 	case "subtitles":
 		return "Usage: rtve subtitles <video-id> [--lang <code|all>] [--text] [--human] [--timeout 25s]\n" +
 			"Download and parse same-origin WebVTT subtitle tracks from RTVE (/resources/vtt/*.vtt).\n" +
-			"Defaults to 'es' if available (otherwise first track). Use --text to omit per-cue timestamps.\n", true
+			"Defaults to 'es' if available (otherwise first track); --lang all downloads up to 20 tracks (16 MiB total cap).\n" +
+			"Use --text to omit per-cue timestamps (truncation warnings go to stderr in --human --text mode).\n", true
 	case "programs":
 		return "Usage: rtve programs [--size 1..60] [--page 1..10000] [--filter <text>] [--human] [--timeout 25s]\n" +
-			"List RTVE programs (default size 20, page 1). --filter filters the fetched page client-side.\n", true
+			"List RTVE programs (default size 20, page 1). Pagination sends page=N&size=S (programas.json ignores offset).\n" +
+			"Note: --filter (max 200 chars) filters the fetched page client-side.\n", true
 	case "program":
 		return "Usage: rtve program <id> [--human] [--timeout 25s]\n" +
 			"Fetch detailed metadata for one RTVE program by numeric ID.\n", true
 	case "news":
 		return "Usage: rtve news [--size 1..60] [--page 1..10000] [--filter <text>] [--human] [--timeout 25s]\n" +
-			"List RTVE news articles (default size 20, page 1). --filter filters the fetched page client-side.\n", true
+			"List RTVE news articles (default size 20, page 1). Pagination sends size & offset=(page-1)*size.\n" +
+			"Note: --filter (max 200 chars) filters the fetched page client-side.\n", true
 	case "channels":
 		return "Usage: rtve channels [--media] [--filter <text>] [--human] [--timeout 25s]\n" +
-			"List RTVE broadcast channels (cadenas.json) or media groups (--media -> medios.json).\n", true
+			"List RTVE broadcast channels (cadenas.json) or media groups (--media -> medios.json).\n" +
+			"Note: --filter (max 200 chars) filters the fetched catalog client-side.\n", true
 	case "mcp":
 		return "Usage: rtve mcp\nRun the strictly read-only JSON-RPC 2.0 MCP server over stdin/stdout.\n", true
 	case "version":
 		return "Usage: rtve version [--human]\nPrint the CLI version.\n", true
+	case "help":
+		return "Usage: rtve help [command]\nShow general usage or help for a command: videos, video, subtitles, programs, program, news, channels, mcp, version, help.\n", true
 	default:
 		return "", false
 	}

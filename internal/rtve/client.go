@@ -1,6 +1,7 @@
 package rtve
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,9 +26,12 @@ const (
 	maxRetryAfterDelay = time.Duration(maxRetryAfterSecs) * time.Second
 	maxRedirects       = 4
 	maxJSONBytes       = 16 << 20 // 16 MiB decompressed JSON safety cap
-	maxVTTBytes        = 8 << 20  // 8 MiB decompressed WebVTT safety cap
+	maxVTTBytes        = 8 << 20  // 8 MiB per-track decompressed WebVTT cap
+	maxTotalVTTBytes   = 16 << 20 // 16 MiB aggregate per-call decompressed WebVTT cap
 	userAgent          = "rtve-cli/0.1 (+https://github.com/AbrahamCete/rtve-cli)"
 )
+
+type vttPolicyContextKey struct{}
 
 type nonRetryableError struct {
 	err error
@@ -42,7 +46,17 @@ type ClientOption func(*Client)
 // WithBaseURL overrides the upstream origin (loopback-only when coming from env).
 func WithBaseURL(raw string) ClientOption {
 	return func(c *Client) {
-		c.baseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" {
+			u.Scheme = strings.ToLower(u.Scheme)
+			u.Host = canonicalAuthority(u)
+			c.baseURL = strings.TrimRight(u.String(), "/")
+			if isLoopbackHost(u.Hostname()) {
+				c.loopbackOnly = true
+			}
+			return
+		}
+		c.baseURL = trimmed
 	}
 }
 
@@ -93,8 +107,9 @@ func equalFoldASCII(a, b string) bool {
 }
 
 // ValidateLoopbackBaseURL strictly validates an RTVE_BASE_URL override for local testing only.
-// Rejects non-loopback hosts, Unicode lookalikes, unbracketed IPv6 authorities,
-// userinfo, queries, ForceQuery, fragments, and empty ports.
+// Canonicalizes scheme and loopback host to lowercase, and rejects non-loopback hosts,
+// Unicode lookalikes, unbracketed IPv6 authorities, userinfo, queries, ForceQuery, fragments,
+// and empty ports.
 func ValidateLoopbackBaseURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -107,7 +122,7 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	if err != nil {
 		return "", &ValidationError{Message: "RTVE_BASE_URL is not a valid URL"}
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if !equalFoldASCII(u.Scheme, "http") && !equalFoldASCII(u.Scheme, "https") {
 		return "", &ValidationError{Message: "RTVE_BASE_URL must use http or https"}
 	}
 	if u.User != nil {
@@ -139,6 +154,8 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	if !isLoopbackHost(host) {
 		return "", &ValidationError{Message: "RTVE_BASE_URL is restricted to loopback hosts (localhost, 127.0.0.1, ::1)"}
 	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = canonicalAuthority(u)
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
@@ -153,12 +170,54 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func makeLoopbackDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback transport rejected malformed address"}}
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if !ip.IsLoopback() {
+				return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback transport blocked non-loopback address"}}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		if !equalFoldASCII(host, "localhost") {
+			return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback transport blocked non-loopback host"}}
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, &UpstreamError{Message: "loopback transport failed to resolve localhost"}
+		}
+		var lastErr error
+		for _, ipAddr := range ips {
+			if !ipAddr.IP.IsLoopback() {
+				return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback transport blocked non-loopback DNS result"}}
+			}
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, &UpstreamError{Message: "loopback transport could not connect to localhost"}
+	}
+}
+
 // Client is a hardened read-only HTTP client for RTVE's public REST API.
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
-	retryDelay time.Duration
-	nowFunc    func() time.Time
+	baseURL      string
+	loopbackOnly bool
+	httpClient   *http.Client
+	retryDelay   time.Duration
+	nowFunc      func() time.Time
 }
 
 // NewClient constructs a hardened read-only RTVE client.
@@ -176,6 +235,12 @@ func NewClient(opts ...ClientOption) *Client {
 	}
 	if c.httpClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if c.loopbackOnly {
+			// H02: Ensure loopback test overrides NEVER route through environment proxies on any hop
+			// and only dial loopback IP addresses.
+			tr.Proxy = nil
+			tr.DialContext = makeLoopbackDialContext()
+		}
 		c.httpClient = &http.Client{
 			Transport:     tr,
 			CheckRedirect: makeRedirectChecker(c.baseURL),
@@ -198,7 +263,8 @@ func canonicalPort(u *url.URL) string {
 	return "80"
 }
 
-// makeRedirectChecker enforces strict 3-tuple RFC 6454 origin parity (scheme, host, port).
+// makeRedirectChecker enforces strict 3-tuple RFC 6454 origin parity (scheme, host, port)
+// and re-applies the full subtitle URL policy on every redirect hop during VTT fetches (M01).
 func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Request) error {
 	baseU, _ := url.Parse(baseRaw)
 	return func(req *http.Request, via []*http.Request) error {
@@ -221,11 +287,29 @@ func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Req
 		if req.URL.User != nil {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect contained credentials (blocked)"}}
 		}
+		// Canonicalize redirect host casing (e.g. LoCalHoSt -> localhost) to prevent proxy/host discrepancies.
+		req.URL.Scheme = strings.ToLower(req.URL.Scheme)
+		req.URL.Host = canonicalAuthority(req.URL)
+
+		if req.Context().Value(vttPolicyContextKey{}) != nil {
+			// Also inspect the raw Location header of the preceding response so dot-segments or
+			// percent-escapes normalized by net/http before CheckRedirect cannot slip past M01/M02.
+			if req.Response != nil {
+				if loc := strings.TrimSpace(req.Response.Header.Get("Location")); loc != "" {
+					if _, err := ValidateSubtitleURL(baseRaw, loc); err != nil {
+						return &nonRetryableError{err: &UpstreamError{Message: "upstream VTT redirect target violated subtitle URL policy (blocked)"}}
+					}
+				}
+			}
+			if _, err := ValidateSubtitleURL(baseRaw, req.URL.String()); err != nil {
+				return &nonRetryableError{err: &UpstreamError{Message: "upstream VTT redirect target violated subtitle URL policy (blocked)"}}
+			}
+		}
 		return nil
 	}
 }
 
-func buildPaginationQuery(page, size int) (string, int) {
+func buildOffsetPaginationQuery(page, size int) (string, int) {
 	offset := (page - 1) * size
 	q := url.Values{}
 	q.Set("size", strconv.Itoa(size))
@@ -235,13 +319,222 @@ func buildPaginationQuery(page, size int) (string, int) {
 	return q.Encode(), offset
 }
 
+// buildPagePaginationQuery builds page-based query params for endpoints like programas.json
+// that honor page=N&size=S and ignore offset (H01).
+func buildPagePaginationQuery(page, size int) (string, int) {
+	offset := (page - 1) * size
+	q := url.Values{}
+	q.Set("size", strconv.Itoa(size))
+	q.Set("page", strconv.Itoa(page))
+	return q.Encode(), offset
+}
+
+// decodeBoundedPage streams RTVE's {"page": {"items": [...], ...}} envelope, enforcing
+// non-null page/items, non-negative pagination integers, non-null object rows, and strict
+// item cardinality caps BEFORE allocating typed slices beyond maxItems (H03, M03).
+func decodeBoundedPage[T any](body []byte, maxItems int, routeLabel string, validateItem func(*T) error) (*rawPage[T], error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned malformed JSON", routeLabel)}
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned non-object JSON root", routeLabel)}
+	}
+
+	var pageRaw json.RawMessage
+	hasPage := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned malformed JSON", routeLabel)}
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned malformed JSON key", routeLabel)}
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned malformed JSON value", routeLabel)}
+		}
+		if key == "page" {
+			pageRaw = val
+			hasPage = true
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned unterminated JSON object", routeLabel)}
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned unexpected trailing JSON tokens", routeLabel)}
+	}
+
+	if !hasPage {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s missing required page object", routeLabel)}
+	}
+	trimmedPage := trimJSONWhitespace(pageRaw)
+	if len(trimmedPage) == 0 || trimmedPage[0] != '{' {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s page field must be a JSON object", routeLabel)}
+	}
+
+	pdec := json.NewDecoder(bytes.NewReader(trimmedPage))
+	ptok, err := pdec.Token()
+	if err != nil {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned malformed page object", routeLabel)}
+	}
+	if delim, ok := ptok.(json.Delim); !ok || delim != '{' {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s page field must be a JSON object", routeLabel)}
+	}
+
+	result := &rawPage[T]{}
+	hasItems := false
+
+	for pdec.More() {
+		keyTok, err := pdec.Token()
+		if err != nil {
+			return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned malformed page key", routeLabel)}
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned non-string page key", routeLabel)}
+		}
+
+		switch key {
+		case "items":
+			hasItems = true
+			arrTok, err := pdec.Token()
+			if err != nil {
+				return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned malformed page.items", routeLabel)}
+			}
+			delim, ok := arrTok.(json.Delim)
+			if !ok || delim != '[' {
+				return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s page.items must be a JSON array", routeLabel)}
+			}
+			items := make([]T, 0)
+			for pdec.More() {
+				if len(items) >= maxItems {
+					return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s exceeded maximum item limit (%d)", routeLabel, maxItems)}
+				}
+				var elemRaw json.RawMessage
+				if err := pdec.Decode(&elemRaw); err != nil {
+					return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned malformed item in page.items", routeLabel)}
+				}
+				et := trimJSONWhitespace(elemRaw)
+				if len(et) == 0 || et[0] != '{' {
+					return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s page.items entries must be JSON objects", routeLabel)}
+				}
+				var item T
+				if err := json.Unmarshal(et, &item); err != nil {
+					return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s item failed schema validation", routeLabel)}
+				}
+				if validateItem != nil {
+					if err := validateItem(&item); err != nil {
+						return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s item invalid: %s", routeLabel, err.Error())}
+					}
+				}
+				items = append(items, item)
+			}
+			endTok, err := pdec.Token()
+			if err != nil {
+				return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned unterminated page.items array", routeLabel)}
+			}
+			if d, ok := endTok.(json.Delim); !ok || d != ']' {
+				return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned unterminated page.items array", routeLabel)}
+			}
+			result.Items = items
+
+		case "number", "size", "offset", "total", "totalPages", "numElements":
+			var numRaw json.RawMessage
+			if err := pdec.Decode(&numRaw); err != nil {
+				return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned invalid page.%s", routeLabel, key)}
+			}
+			nt := trimJSONWhitespace(numRaw)
+			if bytes.Equal(nt, []byte("null")) {
+				continue
+			}
+			n, err := ParseExactJSONInt64(nt)
+			if err != nil || n < 0 || n > int64(mathMaxInt) {
+				return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s page.%s must be a non-negative integer", routeLabel, key)}
+			}
+			switch key {
+			case "number":
+				result.Number = int(n)
+			case "size":
+				result.Size = int(n)
+			case "offset":
+				result.Offset = int(n)
+			case "total":
+				result.Total = int(n)
+			case "totalPages":
+				result.TotalPages = int(n)
+			case "numElements":
+				result.NumElements = int(n)
+			}
+
+		default:
+			var discard json.RawMessage
+			if err := pdec.Decode(&discard); err != nil {
+				return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned malformed page field", routeLabel)}
+			}
+		}
+	}
+	if _, err := pdec.Token(); err != nil {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned unterminated page object", routeLabel)}
+	}
+	if !hasItems {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s missing required page.items array", routeLabel)}
+	}
+	return result, nil
+}
+
+const mathMaxInt = int(^uint(0) >> 1)
+
+func validateRawVideo(v *rawVideo) error {
+	if v.ID == "" {
+		return errors.New("missing video id")
+	}
+	return nil
+}
+
+func validateRawProgram(p *rawProgram) error {
+	if p.ID == "" {
+		return errors.New("missing program id")
+	}
+	return nil
+}
+
+func validateRawNews(n *rawNews) error {
+	if n.ID == "" {
+		return errors.New("missing news id")
+	}
+	return nil
+}
+
+func validateRawChannel(ch *rawChannel) error {
+	if ch.ID == "" {
+		return errors.New("missing channel id")
+	}
+	return nil
+}
+
+func validateRawSubtitle(s *rawSubtitleItem) error {
+	if strings.TrimSpace(s.Lang) == "" {
+		return errors.New("subtitle track missing lang")
+	}
+	if strings.TrimSpace(s.Src) == "" {
+		return errors.New("subtitle track missing src")
+	}
+	return nil
+}
+
 // ListVideos returns a paginated page of RTVE videos (all videos or one program's videos).
 func (c *Client) ListVideos(ctx context.Context, opts VideoListOptions) (*VideoListResult, error) {
 	norm, err := ValidateVideoListOptions(opts)
 	if err != nil {
 		return nil, err
 	}
-	qs, offset := buildPaginationQuery(norm.Page, norm.Size)
+	qs, offset := buildOffsetPaginationQuery(norm.Page, norm.Size)
 	endpoint := c.baseURL + "/api/videos.json?" + qs
 	route := "videos_list"
 	map404 := false
@@ -251,23 +544,27 @@ func (c *Client) ListVideos(ctx context.Context, opts VideoListOptions) (*VideoL
 		map404 = true
 	}
 
-	body, err := c.getPayload(ctx, endpoint, route, "application/json", maxJSONBytes, true, map404)
+	body, err := c.getPayload(ctx, endpoint, route, "application/json", maxJSONBytes, true, map404, false)
 	if err != nil {
 		return nil, err
 	}
-	var env rawEnvelope[rawVideo]
-	if err := json.Unmarshal(body, &env); err != nil || env.Page == nil {
-		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned invalid JSON schema", route)}
+	page, err := decodeBoundedPage(body, norm.Size, route, validateRawVideo)
+	if err != nil {
+		return nil, err
 	}
 
-	videos := make([]Video, 0, len(env.Page.Items))
-	for _, item := range env.Page.Items {
+	foldedNeedle := foldText(norm.Filter)
+	videos := make([]Video, 0, len(page.Items))
+	for _, item := range page.Items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		v := normalizeVideo(item)
 		var progTitle string
 		if v.Program != nil {
 			progTitle = v.Program.Title
 		}
-		if matchesFilter(norm.Filter, v.Title, v.LongTitle, v.Description, progTitle, v.ID) {
+		if matchesFolded(foldedNeedle, v.Title, v.LongTitle, v.Description, progTitle, v.ID) {
 			videos = append(videos, v)
 		}
 	}
@@ -276,9 +573,9 @@ func (c *Client) ListVideos(ctx context.Context, opts VideoListOptions) (*VideoL
 		Page:          norm.Page,
 		Size:          norm.Size,
 		Offset:        offset,
-		Total:         env.Page.Total,
-		TotalPages:    env.Page.TotalPages,
-		FetchedOnPage: len(env.Page.Items),
+		Total:         page.Total,
+		TotalPages:    page.TotalPages,
+		FetchedOnPage: len(page.Items),
 		Returned:      len(videos),
 	}
 	var warnings []string
@@ -305,18 +602,22 @@ func (c *Client) GetVideo(ctx context.Context, id string) (*Video, error) {
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/videos/%s.json", c.baseURL, validID)
-	body, err := c.getPayload(ctx, endpoint, "video_"+validID, "application/json", maxJSONBytes, true, true)
+	route := "video_" + validID
+	body, err := c.getPayload(ctx, endpoint, route, "application/json", maxJSONBytes, true, true, false)
 	if err != nil {
 		return nil, err
 	}
-	var env rawEnvelope[rawVideo]
-	if err := json.Unmarshal(body, &env); err != nil || env.Page == nil {
-		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE video %s returned invalid JSON schema", validID)}
+	page, err := decodeBoundedPage(body, 1, route, validateRawVideo)
+	if err != nil {
+		return nil, err
 	}
-	if len(env.Page.Items) == 0 {
+	if len(page.Items) == 0 {
 		return nil, &NotFoundError{Message: fmt.Sprintf("video %s not found on RTVE", validID)}
 	}
-	v := normalizeVideo(env.Page.Items[0])
+	v := normalizeVideo(page.Items[0])
+	if canonicalNumericID(v.ID) != canonicalNumericID(validID) {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE video detail returned mismatched id %q for requested id %q", v.ID, validID)}
+	}
 	return &v, nil
 }
 
@@ -332,21 +633,22 @@ func (c *Client) GetSubtitles(ctx context.Context, videoID string, opts Subtitle
 	}
 
 	endpoint := fmt.Sprintf("%s/api/videos/%s/subtitulos", c.baseURL, validID)
-	body, err := c.getPayload(ctx, endpoint, "subtitles_"+validID, "application/json", maxJSONBytes, true, true)
+	route := "subtitles_" + validID
+	body, err := c.getPayload(ctx, endpoint, route, "application/json", maxJSONBytes, true, true, false)
 	if err != nil {
 		return nil, err
 	}
-	var env rawEnvelope[rawSubtitleItem]
-	if err := json.Unmarshal(body, &env); err != nil || env.Page == nil {
-		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE subtitles for video %s returned invalid JSON schema", validID)}
+	page, err := decodeBoundedPage(body, maxSubtitleMeta, route, validateRawSubtitle)
+	if err != nil {
+		return nil, err
 	}
-	if len(env.Page.Items) == 0 {
+	if len(page.Items) == 0 {
 		return nil, &NotFoundError{Message: fmt.Sprintf("video %s has no subtitle tracks available on RTVE", validID)}
 	}
 
-	avail := make([]string, 0, len(env.Page.Items))
-	seenLang := make(map[string]bool, len(env.Page.Items))
-	for _, it := range env.Page.Items {
+	avail := make([]string, 0, len(page.Items))
+	seenLang := make(map[string]bool, len(page.Items))
+	for _, it := range page.Items {
 		l := strings.ToLower(strings.TrimSpace(it.Lang))
 		if l != "" && !seenLang[l] {
 			seenLang[l] = true
@@ -354,7 +656,7 @@ func (c *Client) GetSubtitles(ctx context.Context, videoID string, opts Subtitle
 		}
 	}
 
-	selected := selectSubtitleItems(env.Page.Items, reqLang)
+	selected := selectSubtitleItems(page.Items, reqLang)
 	if len(selected) == 0 {
 		return nil, &NotFoundError{
 			Message: fmt.Sprintf("subtitle language %q not available for video %s (available: %s)", reqLang, validID, strings.Join(avail, ", ")),
@@ -378,12 +680,24 @@ func (c *Client) GetSubtitles(ctx context.Context, videoID string, opts Subtitle
 	}
 
 	tracks := make([]SubtitleTrack, 0, len(selected))
+	remainingBudget := maxTotalVTTBytes
 	for i, it := range selected {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if remainingBudget <= 0 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("aggregate subtitle download for video %s exceeded %d-byte safety limit", validID, maxTotalVTTBytes)}
+		}
+		trackLimit := maxVTTBytes
+		if remainingBudget < trackLimit {
+			trackLimit = remainingBudget
+		}
 		lang := strings.ToLower(strings.TrimSpace(it.Lang))
-		vttBody, err := c.getPayload(ctx, resolvedURLs[i], fmt.Sprintf("vtt_%s_%s", validID, lang), "text/vtt, text/plain;q=0.9", maxVTTBytes, false, true)
+		vttBody, err := c.getPayload(ctx, resolvedURLs[i], fmt.Sprintf("vtt_%s_%s", validID, lang), "text/vtt, text/plain;q=0.9", trackLimit, false, true, true)
 		if err != nil {
 			return nil, err
 		}
+		remainingBudget -= len(vttBody)
 		cues, transcript, err := ParseWebVTT(vttBody)
 		if err != nil {
 			return nil, err
@@ -416,7 +730,6 @@ func selectSubtitleItems(items []rawSubtitleItem, reqLang string) []rawSubtitleI
 		return items
 	}
 	if reqLang == "" {
-		// Default to Spanish ("es") when present; otherwise pick the first available track.
 		for _, it := range items {
 			if equalFoldASCII(strings.TrimSpace(it.Lang), "es") {
 				return []rawSubtitleItem{it}
@@ -433,44 +746,56 @@ func selectSubtitleItems(items []rawSubtitleItem, reqLang string) []rawSubtitleI
 }
 
 // ListPrograms returns a paginated page of RTVE programs.
+// Uses page=N&size=S because RTVE's programas.json ignores offset and advances cleanly on page (H01).
 func (c *Client) ListPrograms(ctx context.Context, opts ListOptions) (*ProgramListResult, error) {
 	norm, err := ValidateListOptions(opts)
 	if err != nil {
 		return nil, err
 	}
-	qs, offset := buildPaginationQuery(norm.Page, norm.Size)
+	qs, logicalOffset := buildPagePaginationQuery(norm.Page, norm.Size)
 	endpoint := c.baseURL + "/api/programas.json?" + qs
-	body, err := c.getPayload(ctx, endpoint, "programs_list", "application/json", maxJSONBytes, true, false)
+	body, err := c.getPayload(ctx, endpoint, "programs_list", "application/json", maxJSONBytes, true, false, false)
 	if err != nil {
 		return nil, err
 	}
-	var env rawEnvelope[rawProgram]
-	if err := json.Unmarshal(body, &env); err != nil || env.Page == nil {
-		return nil, &UpstreamError{Message: "RTVE programs list returned invalid JSON schema"}
+	page, err := decodeBoundedPage(body, norm.Size, "programs_list", validateRawProgram)
+	if err != nil {
+		return nil, err
 	}
 
-	programs := make([]Program, 0, len(env.Page.Items))
-	for _, item := range env.Page.Items {
+	foldedNeedle := foldText(norm.Filter)
+	programs := make([]Program, 0, len(page.Items))
+	for _, item := range page.Items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		p := normalizeProgram(item)
 		var chTitle string
 		if p.Channel != nil {
 			chTitle = p.Channel.Title
 		}
-		if matchesFilter(norm.Filter, p.Title, p.Name, p.LongTitle, p.Description, chTitle, p.ID) {
+		if matchesFolded(foldedNeedle, p.Title, p.Name, p.LongTitle, p.Description, chTitle, p.ID) {
 			programs = append(programs, p)
 		}
 	}
 
+	reportedPage := norm.Page
+	if page.Number > 0 {
+		reportedPage = page.Number
+	}
 	pi := PageInfo{
-		Page:          norm.Page,
+		Page:          reportedPage,
 		Size:          norm.Size,
-		Offset:        offset,
-		Total:         env.Page.Total,
-		TotalPages:    env.Page.TotalPages,
-		FetchedOnPage: len(env.Page.Items),
+		Offset:        logicalOffset,
+		Total:         page.Total,
+		TotalPages:    page.TotalPages,
+		FetchedOnPage: len(page.Items),
 		Returned:      len(programs),
 	}
 	var warnings []string
+	if page.Number > 0 && page.Number != norm.Page {
+		warnings = append(warnings, fmt.Sprintf("requested programs page %d, upstream returned page %d", norm.Page, page.Number))
+	}
 	if norm.Filter != "" {
 		pi.FilteredClientSide = true
 		pi.FilterQuery = norm.Filter
@@ -493,18 +818,22 @@ func (c *Client) GetProgram(ctx context.Context, id string) (*Program, error) {
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/programas/%s.json", c.baseURL, validID)
-	body, err := c.getPayload(ctx, endpoint, "program_"+validID, "application/json", maxJSONBytes, true, true)
+	route := "program_" + validID
+	body, err := c.getPayload(ctx, endpoint, route, "application/json", maxJSONBytes, true, true, false)
 	if err != nil {
 		return nil, err
 	}
-	var env rawEnvelope[rawProgram]
-	if err := json.Unmarshal(body, &env); err != nil || env.Page == nil {
-		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE program %s returned invalid JSON schema", validID)}
+	page, err := decodeBoundedPage(body, 1, route, validateRawProgram)
+	if err != nil {
+		return nil, err
 	}
-	if len(env.Page.Items) == 0 {
+	if len(page.Items) == 0 {
 		return nil, &NotFoundError{Message: fmt.Sprintf("program %s not found on RTVE", validID)}
 	}
-	p := normalizeProgram(env.Page.Items[0])
+	p := normalizeProgram(page.Items[0])
+	if canonicalNumericID(p.ID) != canonicalNumericID(validID) {
+		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE program detail returned mismatched id %q for requested id %q", p.ID, validID)}
+	}
 	return &p, nil
 }
 
@@ -514,21 +843,25 @@ func (c *Client) ListNews(ctx context.Context, opts ListOptions) (*NewsListResul
 	if err != nil {
 		return nil, err
 	}
-	qs, offset := buildPaginationQuery(norm.Page, norm.Size)
+	qs, offset := buildOffsetPaginationQuery(norm.Page, norm.Size)
 	endpoint := c.baseURL + "/api/noticias.json?" + qs
-	body, err := c.getPayload(ctx, endpoint, "news_list", "application/json", maxJSONBytes, true, false)
+	body, err := c.getPayload(ctx, endpoint, "news_list", "application/json", maxJSONBytes, true, false, false)
 	if err != nil {
 		return nil, err
 	}
-	var env rawEnvelope[rawNews]
-	if err := json.Unmarshal(body, &env); err != nil || env.Page == nil {
-		return nil, &UpstreamError{Message: "RTVE news list returned invalid JSON schema"}
+	page, err := decodeBoundedPage(body, norm.Size, "news_list", validateRawNews)
+	if err != nil {
+		return nil, err
 	}
 
-	articles := make([]NewsArticle, 0, len(env.Page.Items))
-	for _, item := range env.Page.Items {
+	foldedNeedle := foldText(norm.Filter)
+	articles := make([]NewsArticle, 0, len(page.Items))
+	for _, item := range page.Items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		n := normalizeNews(item)
-		if matchesFilter(norm.Filter, n.Title, n.LongTitle, n.AnteTitle, n.Summary, n.Category, n.Author, n.ID) {
+		if matchesFolded(foldedNeedle, n.Title, n.LongTitle, n.AnteTitle, n.Summary, n.Category, n.Author, n.ID) {
 			articles = append(articles, n)
 		}
 	}
@@ -537,9 +870,9 @@ func (c *Client) ListNews(ctx context.Context, opts ListOptions) (*NewsListResul
 		Page:          norm.Page,
 		Size:          norm.Size,
 		Offset:        offset,
-		Total:         env.Page.Total,
-		TotalPages:    env.Page.TotalPages,
-		FetchedOnPage: len(env.Page.Items),
+		Total:         page.Total,
+		TotalPages:    page.TotalPages,
+		FetchedOnPage: len(page.Items),
 		Returned:      len(articles),
 	}
 	var warnings []string
@@ -573,35 +906,49 @@ func (c *Client) ListChannels(ctx context.Context, opts ChannelListOptions) (*Ch
 		kind = "media"
 	}
 
-	body, err := c.getPayload(ctx, endpoint, route, "application/json", maxJSONBytes, true, false)
+	body, err := c.getPayload(ctx, endpoint, route, "application/json", maxJSONBytes, true, false, false)
 	if err != nil {
 		return nil, err
 	}
-	var env rawEnvelope[rawChannel]
-	if err := json.Unmarshal(body, &env); err != nil || env.Page == nil {
-		return nil, &UpstreamError{Message: fmt.Sprintf("RTVE %s returned invalid JSON schema", route)}
+	page, err := decodeBoundedPage(body, maxCatalogItems, route, validateRawChannel)
+	if err != nil {
+		return nil, err
 	}
 
-	channels := make([]Channel, 0, len(env.Page.Items))
-	for _, item := range env.Page.Items {
+	foldedNeedle := foldText(norm.Filter)
+	channels := make([]Channel, 0, len(page.Items))
+	for _, item := range page.Items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		ch := normalizeChannel(item)
-		if matchesFilter(norm.Filter, ch.Title, ch.UID, ch.Permalink, ch.ID) {
+		if matchesFolded(foldedNeedle, ch.Title, ch.UID, ch.Permalink, ch.ID) {
 			channels = append(channels, ch)
 		}
 	}
 
-	return &ChannelListResult{
-		Kind:               kind,
-		Count:              len(channels),
-		Total:              len(env.Page.Items),
-		FilteredClientSide: norm.Filter != "",
-		FilterQuery:        norm.Filter,
-		Channels:           channels,
-		Source:             sourceRTVE,
-	}, nil
+	upstreamTotal := page.Total
+	if upstreamTotal == 0 && len(page.Items) > 0 {
+		upstreamTotal = len(page.Items)
+	}
+	res := &ChannelListResult{
+		Kind:         kind,
+		Count:        len(channels),
+		FetchedCount: len(page.Items),
+		Total:        upstreamTotal,
+		Channels:     channels,
+		Source:       sourceRTVE,
+	}
+	if norm.Filter != "" {
+		res.FilteredClientSide = true
+		res.FilterQuery = norm.Filter
+		res.FilterScope = "fetched_catalog"
+		res.Warnings = []string{catalogFilterNote}
+	}
+	return res, nil
 }
 
-func (c *Client) getPayload(ctx context.Context, endpoint, routeLabel, accept string, maxBytes int, expectJSON, map404 bool) ([]byte, error) {
+func (c *Client) getPayload(ctx context.Context, endpoint, routeLabel, accept string, maxBytes int, expectJSON, map404, enforceVTTPolicy bool) ([]byte, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultHTTPTimeout)
@@ -613,7 +960,7 @@ func (c *Client) getPayload(ctx context.Context, endpoint, routeLabel, accept st
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		body, retryWait, err := c.doSingleGET(ctx, endpoint, routeLabel, accept, maxBytes, expectJSON, map404)
+		body, retryWait, err := c.doSingleGET(ctx, endpoint, routeLabel, accept, maxBytes, expectJSON, map404, enforceVTTPolicy)
 		if err == nil {
 			return body, nil
 		}
@@ -651,8 +998,12 @@ func (c *Client) getPayload(ctx context.Context, endpoint, routeLabel, accept st
 	return nil, lastErr
 }
 
-func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel, accept string, maxBytes int, expectJSON, map404 bool) ([]byte, time.Duration, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel, accept string, maxBytes int, expectJSON, map404, enforceVTTPolicy bool) ([]byte, time.Duration, error) {
+	reqCtx := ctx
+	if enforceVTTPolicy {
+		reqCtx = context.WithValue(ctx, vttPolicyContextKey{}, struct{}{})
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("failed to build request for %s", routeLabel)}}
 	}

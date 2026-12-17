@@ -71,7 +71,9 @@ func writeJSON(w io.Writer, v any) error {
 	if err := enc.Encode(v); err != nil {
 		return err
 	}
-	_, err := w.Write(buf.Bytes())
+	// M15: Escape DEL, C1, BiDi, and Unicode line/paragraph controls in JSON stdout
+	// so decoded JSON strings remain identical while raw stdout stays terminal/log safe.
+	_, err := w.Write(escapeJSONDisplayControls(buf.Bytes()))
 	return err
 }
 
@@ -293,7 +295,10 @@ func renderChannelsHuman(w io.Writer, res *rtve.ChannelListResult) error {
 	if res.Kind == "media" {
 		label = "Media Groups"
 	}
-	fmt.Fprintf(&buf, "RTVE %s (%d of %d)\n", label, res.Count, res.Total)
+	fmt.Fprintf(&buf, "RTVE %s (showing %d of %d fetched; upstream total %d)\n", label, res.Count, res.FetchedCount, res.Total)
+	for _, warn := range res.Warnings {
+		fmt.Fprintf(&buf, "Note: %s\n", sanitizeText(warn))
+	}
 	if len(res.Channels) == 0 {
 		fmt.Fprintln(&buf, "No entries match the current query.")
 		_, err := w.Write(buf.Bytes())
