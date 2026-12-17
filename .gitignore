@@ -1,0 +1,6 @@
+/rtve
+/dist/
+*.exe
+*.out
+*.test
+coverage.txt
